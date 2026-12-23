@@ -74,7 +74,7 @@ a version.
 ### Fixed
 - **One slow circuit no longer holds up a whole archive walk.** `--mode tree` waited for a
   piece on a trickling circuit for as long as it took, since bytes kept arriving and no
-  timeout fired. A request that takes over three times as long as its peers is now raced on
+  timeout fired. A request heading for over three times what its peers needed is now raced on
   another daemon, and the slow lane gets a new circuit.
 - **`--mode tree` ends when its work is done.** After an extract from a `.tar.xz` it could sit
   there for good with the file already written, waiting on pieces it had meant to fetch ahead

@@ -20,8 +20,8 @@ elsewhere. Three regimes fall out of one axis, the number of bytes asked for:
 * 1 MiB and over — **split**, using OnionAccelerator's own size-aware formula. An xz
   block or a solid 7z folder arrives on every lane at once.
 
-Plain and split requests are also **raced when late**: one that has run for several times
-what its peers needed gets a second copy on an idle lane of another daemon, and the first
+Plain and split requests are also **raced when late**: one that is heading for several
+times what its peers needed gets a second copy on an idle lane of another daemon, and the first
 whole answer wins. A circuit seldom dies outright; it trickles, every read arrives in time,
 and no read timeout ever fires while the whole walk waits behind it.
 
@@ -84,8 +84,9 @@ DEFAULT_HEAD_RACE = 3
 # timeout returns the lane to the pool instead of leaving it parked behind a stalled exit.
 HEDGE_READ_TIMEOUT = 30
 
-# When a request counts as late: RACE_FACTOR times what its peers lately needed for as many
-# bytes, and never before RACE_FLOOR seconds. Relative on purpose: when every circuit is
+# When a request counts as late: at the speed it is going it will take RACE_FACTOR times what
+# its peers lately needed for as many bytes. Never before RACE_FLOOR seconds, nor before the
+# time its peers needed. Relative on purpose: when every circuit is
 # slow none of them is late, and a second copy would only take bandwidth from the first.
 # Until RACE_PEERS requests have finished there is nothing to compare with, hence RACE_BLIND.
 RACE_FACTOR = 3.0
@@ -677,11 +678,16 @@ class PooledTransport:
         usual = self._usual(want)
         if usual is None:
             return elapsed > RACE_BLIND
-        if elapsed <= max(RACE_FLOOR, RACE_FACTOR * usual):
+        if elapsed <= max(RACE_FLOOR, usual):
             return False
-        # Nearly there: a fresh copy would arrive second.
         got = attempt.received
-        return got == 0 or elapsed * (want - got) / got > usual
+        if got == 0:
+            return True
+        # Judged by where it is heading, not by waiting until it is there: a large piece at
+        # a tenth of the usual speed would otherwise be given minutes. The second half is for
+        # one that is nearly done, where a fresh copy would arrive second.
+        total = elapsed * want / got
+        return total > RACE_FACTOR * usual and total - elapsed > usual
 
     def _raced(self, url: str, start: int, end: int, lane: Lane, abort: threading.Event) -> bytes:
         """One attempt at a range, with another copy on another daemon if it runs late.

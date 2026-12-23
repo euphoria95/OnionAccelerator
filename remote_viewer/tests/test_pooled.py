@@ -800,3 +800,24 @@ def test_get_ranges_reports_what_went_wrong_and_not_that_it_stopped(server, monk
         assert _all_lanes_come_back(t)
     finally:
         t.close()
+
+
+@pytest.mark.parametrize("elapsed, got, late", [
+    (2, 0, False),          # under the floor, whatever it is doing
+    (9, 500_000, False),    # slow, but peers have not finished in this time either
+    (12, 0, True),          # nothing at all, and by now they would have
+    (12, 200_000, True),    # heading for 60 s where peers need 10
+    (12, 500_000, False),   # heading for 24 s
+    (50, 900_000, False),   # far too slow, but a fresh copy would arrive second
+    (50, 700_000, True),
+])
+def test_late_is_judged_by_where_a_request_is_heading(elapsed, got, late):
+    from rvtree.transport.pooled import _Attempt
+
+    t = PooledTransport(endpoints=["direct"] * 2)
+    t._bulk.extend([10 / 1_000_000] * 5)        # peers: a million bytes in ten seconds
+    attempt = _Attempt(t._pool._lanes[0], threading.Event())
+    attempt.started = time.monotonic() - elapsed
+    attempt.received = got
+    assert t._is_late(attempt, 1_000_000) is late
+    t.close()
