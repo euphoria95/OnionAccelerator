@@ -39,7 +39,7 @@ import statistics
 import threading
 import time
 from collections import deque
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from typing import Collection, Optional, Sequence, Union
 from urllib.parse import urlsplit, urlunsplit
 
@@ -474,10 +474,6 @@ class PooledTransport:
                     )
                 )
         self._pool = LanePool(lanes)
-        self._exec = ThreadPoolExecutor(
-            max_workers=max(1, len(lanes)), thread_name_prefix="rv-fetch"
-        )
-
         # Surface compatibility with ``Transport``.
         self.proxy = self.endpoints[0].proxy_url
         self.n_circuits = len(lanes)
@@ -534,12 +530,15 @@ class PooledTransport:
         """
         self._closed.set()
         self._pool.close()
-        self._exec.shutdown(wait=False, cancel_futures=True)
         for lane in self._pool._lanes:
             try:
                 lane.circuit.session.close()
             except Exception:  # noqa: BLE001 - closing is best-effort
                 pass
+
+    def _refuse_if_closed(self) -> None:
+        if self._closed.is_set():
+            raise TransportError("the transport is closed")
 
     # -- accounting ------------------------------------------------------------
     def _count_request(self) -> None:
@@ -607,6 +606,7 @@ class PooledTransport:
         """Fetch one absolute range on one lane. Never retries; the caller decides that."""
         want = end - start + 1
         circuit = lane.circuit
+        self._refuse_if_closed()
         log.debug(
             "GET bytes=%d-%d (%s) on lane %d (%s)",
             start,
@@ -803,8 +803,9 @@ class PooledTransport:
                     raise TransportError("abandoned: nobody is waiting for this range")
                 if lane is None:
                     lane = self._pool.acquire(exclude=last_endpoint)
-                # With one daemon there is nowhere to race to, so no thread is spent on it.
-                raced = self.daemons > 1
+                # With one daemon there is nowhere to race to, but a caller on a silent circuit
+                # can still walk away. With one lane there is no prefetch that would need to.
+                raced = self.lanes > 1
                 used = lane
                 try:
                     if raced:
@@ -857,28 +858,47 @@ class PooledTransport:
             if lane is not None:
                 self._pool.release(lane)
 
-    def _submit(self, jobs: Sequence[tuple]) -> list[Future]:
-        """Start ``(lane, fn, *args)`` jobs, each of which gives its own lane back.
+    def _start(self, jobs: Sequence[tuple]) -> list[Future]:
+        """Run ``(lane, fn, *args)`` jobs, each in a thread of its own.
 
-        A job that never starts cannot do that, because the pool was shut down or the job was
-        cancelled in the queue, so its lane is given back here. One lane lost that way is
-        enough to leave a later ``acquire`` waiting for its whole timeout.
+        A job gives its lane back itself, so a lane is only released here if its thread could
+        not be started. Not an executor, on purpose: its threads are joined at interpreter
+        exit, and a request on a silent circuit would hold a finished program for as long as
+        its timeout; and work cancelled in its queue is never reported to ``wait()``, which
+        would hold it forever.
         """
         futures: list[Future] = []
-        for i, (lane, fn, *args) in enumerate(jobs):
+        for i, (_, fn, *args) in enumerate(jobs):
+            future: Future = Future()
+            thread = threading.Thread(
+                target=self._run, args=(future, fn, *args), name=f"rv-fetch-{i}", daemon=True
+            )
             try:
-                future = self._exec.submit(fn, *args)
+                thread.start()
             except RuntimeError as exc:
                 for unstarted, *_ in jobs[i:]:
-                    self._pool.release(unstarted)
-                for started in futures:
-                    started.cancel()
-                raise TransportError("the transport is closed") from exc
-            future.add_done_callback(
-                lambda f, lane=lane: self._pool.release(lane) if f.cancelled() else None
-            )
+                    if unstarted is not None:
+                        self._pool.release(unstarted)
+                raise TransportError(f"could not start a fetch thread: {exc}") from exc
             futures.append(future)
         return futures
+
+    @staticmethod
+    def _run(future: Future, fn, *args) -> None:
+        try:
+            result = fn(*args)
+        except BaseException as exc:  # noqa: BLE001 - handed to whoever waits
+            future.set_exception(exc)
+        else:
+            future.set_result(result)
+
+    def _next_done(self, pending: set[Future]) -> tuple[set[Future], set[Future]]:
+        """Wait for one more racer, but not past the closing of the transport."""
+        while True:
+            done, left = wait(pending, timeout=RACE_TICK, return_when=FIRST_COMPLETED)
+            if done:
+                return done, left
+            self._refuse_if_closed()
 
     # -- fetching --------------------------------------------------------------
     def get_range(self, url: str, start: int, end: int) -> bytes:
@@ -926,7 +946,7 @@ class PooledTransport:
         )
         abort = threading.Event()
         try:
-            futures = self._submit([
+            futures = self._start([
                 (held[i], self._fetch_span, url, spans[i], held[i], abort)
                 for i in range(1, len(spans))
             ])
@@ -943,8 +963,6 @@ class PooledTransport:
                 parts[i] = fut.result()
         except BaseException:
             abort.set()
-            for fut in futures:
-                fut.cancel()
             wait(futures)
             raise
         body = b"".join(parts)
@@ -1003,7 +1021,7 @@ class PooledTransport:
         # Losers get a shortened read timeout: a copy still silent after this long was
         # never going to win, and its lane is worth more back in the pool.
         loser_timeout = (self.timeout[0], min(self.timeout[1], HEDGE_READ_TIMEOUT))
-        futures = self._submit([
+        futures = self._start([
             (lane, self._one_shot, url, (start, end), lane, abort,
              loser_timeout if i else None)
             for i, lane in enumerate(held)
@@ -1013,7 +1031,7 @@ class PooledTransport:
         errors: list[Exception] = []
         try:
             while pending:
-                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                done, pending = self._next_done(pending)
                 for fut in done:
                     exc = fut.exception()
                     if exc is None:
@@ -1024,8 +1042,6 @@ class PooledTransport:
         finally:
             # Whoever is still running is racing for an answer nobody wants.
             abort.set()
-            for fut in futures:
-                fut.cancel()
 
         # Every copy failed. Fall through to the full retry ladder, which parks endpoints
         # and works its way across the pool rather than giving up on a transient outage.
@@ -1057,20 +1073,32 @@ class PooledTransport:
             return [self._fetch_span(url, s, None, threading.Event()) for s in spans]
 
         abort = threading.Event()
-        futures = [
-            self._exec.submit(self._fetch_span, url, span, None, abort) for span in spans[1:]
-        ]
         out: list[bytes] = [b""] * len(spans)
+        todo = deque(enumerate(spans))
+
+        def work() -> None:
+            while not abort.is_set():
+                try:
+                    i, span = todo.popleft()
+                except IndexError:
+                    return
+                try:
+                    out[i] = self._fetch_span(url, span, None, abort)
+                except BaseException:
+                    abort.set()
+                    raise
+
+        futures = self._start([(None, work)] * (min(self.lanes, len(spans)) - 1))
+        errors: list[BaseException] = []
         try:
-            out[0] = self._fetch_span(url, spans[0], None, abort)
-            for i, fut in enumerate(futures, start=1):
-                out[i] = fut.result()
-        except BaseException:
-            abort.set()
-            for fut in futures:
-                fut.cancel()
-            wait(futures)
-            raise
+            work()
+        except BaseException as exc:  # noqa: BLE001 - raised below, once the others have ended
+            errors.append(exc)
+        wait(futures)
+        errors += [exc for exc in (fut.exception() for fut in futures) if exc is not None]
+        if errors:
+            # The first to fail stops the rest, and theirs only says that they were stopped.
+            raise next((e for e in errors if "abandoned" not in str(e)), errors[0])
         return out
 
     def head_like(self, url: str) -> tuple[int, dict[str, str]]:
@@ -1098,12 +1126,12 @@ class PooledTransport:
                 self._pool.release(lane)
 
         abort = threading.Event()
-        futures = self._submit([(lane, self._head_race_one, url, lane, abort) for lane in held])
+        futures = self._start([(lane, self._head_race_one, url, lane, abort) for lane in held])
         pending = set(futures)
         errors: list[Exception] = []
         try:
             while pending:
-                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                done, pending = self._next_done(pending)
                 for fut in done:
                     exc = fut.exception()
                     if exc is None:
@@ -1113,8 +1141,6 @@ class PooledTransport:
                     errors.append(exc)
         finally:
             abort.set()
-            for fut in futures:
-                fut.cancel()
         raise errors[0] if errors else TransportError(f"could not probe {url}")
 
     def _head_race_one(
@@ -1140,6 +1166,7 @@ class PooledTransport:
         # range requests, and it is what the listing summary and the byte budgets in the
         # tests are stated in. A capability probe is not part of that story.
         circuit = lane.circuit
+        self._refuse_if_closed()
         try:
             r, effective = gate.get(
                 circuit.session,

@@ -665,8 +665,6 @@ def test_close_releases_every_thread_still_fetching(
     """
     from rvtree.transport import gate
 
-    if silent and endpoints == 1:
-        pytest.skip("with one daemon a request runs inline and ends with its read timeout")
     hold = threading.Event()
     real = gate.get
 
@@ -713,3 +711,92 @@ def test_a_closed_pool_turns_waiters_away_at_once():
         pool.acquire()
     assert time.monotonic() - began < 2
     assert pool.try_acquire() is None
+
+
+@pytest.mark.parametrize("call", ["split", "ranges", "plain", "hedge", "head"])
+def test_close_wakes_a_caller_whose_requests_get_no_answer(server, monkeypatch, call):
+    hold = threading.Event()
+    monkeypatch.setattr(
+        "rvtree.transport.pooled.gate.get", lambda *a, **k: hold.wait(30) and 1 / 0)
+    t = PooledTransport(endpoints=["direct"] * 4)
+    url = f"{server.base}/test.multiblock.tar.xz"
+    calls = {
+        "split": lambda: t.get_range(url, 0, 4 * MIN_SPLIT - 1),
+        "ranges": lambda: t.get_ranges(url, [(i * 1000, i * 1000 + 999) for i in range(9)]),
+        "plain": lambda: t.get_range(url, 0, 199_999),
+        "hedge": lambda: t.get_range(url, 0, 4095),
+        "head": lambda: t.head_like(url),
+    }
+    outcome = []
+
+    def caller():
+        try:
+            calls[call]()
+        except Exception as exc:  # noqa: BLE001 - checked below
+            outcome.append(exc)
+
+    thread = threading.Thread(target=caller, daemon=True)
+    thread.start()
+    time.sleep(0.3)
+    t.close()
+    thread.join(3)
+    alive = thread.is_alive()
+    hold.set()
+    assert not alive
+    assert isinstance(outcome[0], TransportError)
+    assert _all_lanes_come_back(t)
+
+
+@pytest.mark.parametrize("silent", [False, True])
+def test_the_program_ends_with_prefetches_still_in_flight(server, silent):
+    """The whole of it, in a real interpreter: that is where the threads are joined.
+
+    It used to stay for good, because pieces cancelled in a queue were never reported to
+    the prefetch that waited for them.
+    """
+    import os
+    import subprocess
+    import sys
+
+    code = f"""
+import threading, time
+from concurrent.futures import ThreadPoolExecutor
+from rvtree.transport import PooledTransport, gate
+real = gate.get
+def get(*a, **k):
+    time.sleep(60 if {silent} else 0.2)
+    return real(*a, **k)
+gate.get = get
+t = PooledTransport(endpoints=["direct"] * 8)
+ahead = ThreadPoolExecutor(8)       # as the xz reader does
+for i in range(16):
+    ahead.submit(t.get_range, "{server.base}/test.multiblock.tar.xz", 0, 4 * 1048576 - 1)
+    ahead.submit(t.get_range, "{server.base}/test.multiblock.tar.xz", 0, 4095)
+time.sleep(0.5)
+ahead.shutdown(wait=False)
+t.close()
+"""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    began = time.monotonic()
+    subprocess.run([sys.executable, "-c", code], cwd=root, timeout=30, check=True,
+                   stderr=subprocess.DEVNULL)
+    assert time.monotonic() - began < 15
+
+
+def test_get_ranges_reports_what_went_wrong_and_not_that_it_stopped(server, monkeypatch):
+    t = PooledTransport(endpoints=["direct"] * 4, hedge=1, retries=1)
+    real = t._one_request
+
+    def one(url, start, end, lane, abort, timeout=None):
+        if start == 5000:
+            raise TransportError("the fifth is broken")
+        return real(url, start, end, lane, abort, timeout)
+
+    monkeypatch.setattr(t, "_one_request", one)
+    spans = [(i * 1000, i * 1000 + 999) for i in range(40)]
+    try:
+        with pytest.raises(TransportError, match="the fifth is broken"):
+            t.get_ranges(f"{server.base}/test.tar", spans)
+        assert _all_lanes_come_back(t)
+    finally:
+        t.close()
