@@ -39,7 +39,7 @@ import statistics
 import threading
 import time
 from collections import deque
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Collection, Optional, Sequence, Union
 from urllib.parse import urlsplit, urlunsplit
 
@@ -258,6 +258,7 @@ class LanePool:
         self._idx = 0
         self._cv = threading.Condition()
         self._taken: dict[int, int] = {i: 0 for i in range(len(self._lanes))}
+        self._closed = False
 
     def __len__(self) -> int:
         return len(self._lanes)
@@ -307,6 +308,8 @@ class LanePool:
         deadline = time.monotonic() + timeout
         with self._cv:
             while True:
+                if self._closed:
+                    raise TransportError("the transport is closed")
                 for constraint in (self._STRICT, self._NO_EXCLUDE, self._ANY):
                     if constraint == self._ANY and patient:
                         break
@@ -340,6 +343,8 @@ class LanePool:
         """
         avoid = self._addresses(exclude)
         with self._cv:
+            if self._closed:
+                return None
             constraints = (self._STRICT,) if strict else (self._STRICT, self._NO_EXCLUDE)
             for constraint in constraints:
                 lane = self._pick(constraint, avoid)
@@ -352,6 +357,12 @@ class LanePool:
             self._free.add(lane.index)
             # All of them, not one: waiters differ in what they will accept, and waking only
             # one that has to turn this lane down would leave it idle beside one that would not.
+            self._cv.notify_all()
+
+    def close(self) -> None:
+        """Hand out nothing more, and turn away everybody who is waiting."""
+        with self._cv:
+            self._closed = True
             self._cv.notify_all()
 
     def mark_dead(self, endpoint: Endpoint) -> None:
@@ -471,6 +482,7 @@ class PooledTransport:
         self.proxy = self.endpoints[0].proxy_url
         self.n_circuits = len(lanes)
 
+        self._closed = threading.Event()
         self._lock = threading.Lock()
         self.bytes_fetched = 0
         self.requests_made = 0
@@ -514,6 +526,14 @@ class PooledTransport:
         return self.bytes_fetched / self.seconds_transferring
 
     def close(self) -> None:
+        """Let go of everything, including requests still in flight.
+
+        A prefetch outlives the read that made it pointless, on a thread the interpreter
+        joins at exit. Whatever that thread waits for, here or in the lane pool, has to end
+        now, or a finished program sits there for as long as the wait would have lasted.
+        """
+        self._closed.set()
+        self._pool.close()
         self._exec.shutdown(wait=False, cancel_futures=True)
         for lane in self._pool._lanes:
             try:
@@ -560,8 +580,8 @@ class PooledTransport:
         received = 0
         try:
             for chunk in response.iter_content(CHUNK):
-                if abort.is_set():
-                    raise TransportError("abandoned: a sibling sub-range already failed")
+                if abort.is_set() or self._closed.is_set():
+                    raise TransportError("abandoned: nobody is waiting for this range")
                 chunks.append(chunk)
                 received += len(chunk)
                 if isinstance(abort, _Attempt):
@@ -718,7 +738,7 @@ class PooledTransport:
             while True:
                 with changed:
                     finished = next((a for a in running if a.done), None)
-                    if finished is None:
+                    if finished is None and not self._closed.is_set():
                         changed.wait(RACE_TICK)
                         finished = next((a for a in running if a.done), None)
                 if finished is not None:
@@ -735,8 +755,8 @@ class PooledTransport:
                     self._pool.release(finished.lane)
                     if not running:
                         raise error
-                elif abort.is_set():
-                    raise TransportError("abandoned: a sibling sub-range already failed")
+                elif abort.is_set() or self._closed.is_set():
+                    raise TransportError("abandoned: nobody is waiting for this range")
                 elif len(running) < RACE_COPIES and self._is_late(running[-1], want):
                     late = running[-1]
                     late.late = True
@@ -779,8 +799,8 @@ class PooledTransport:
         _local.in_worker = True
         try:
             for attempt in range(self.retries):
-                if abort.is_set():
-                    raise TransportError("abandoned: a sibling sub-range already failed")
+                if abort.is_set() or self._closed.is_set():
+                    raise TransportError("abandoned: nobody is waiting for this range")
                 if lane is None:
                     lane = self._pool.acquire(exclude=last_endpoint)
                 # With one daemon there is nowhere to race to, so no thread is spent on it.
@@ -837,6 +857,29 @@ class PooledTransport:
             if lane is not None:
                 self._pool.release(lane)
 
+    def _submit(self, jobs: Sequence[tuple]) -> list[Future]:
+        """Start ``(lane, fn, *args)`` jobs, each of which gives its own lane back.
+
+        A job that never starts cannot do that, because the pool was shut down or the job was
+        cancelled in the queue, so its lane is given back here. One lane lost that way is
+        enough to leave a later ``acquire`` waiting for its whole timeout.
+        """
+        futures: list[Future] = []
+        for i, (lane, fn, *args) in enumerate(jobs):
+            try:
+                future = self._exec.submit(fn, *args)
+            except RuntimeError as exc:
+                for unstarted, *_ in jobs[i:]:
+                    self._pool.release(unstarted)
+                for started in futures:
+                    started.cancel()
+                raise TransportError("the transport is closed") from exc
+            future.add_done_callback(
+                lambda f, lane=lane: self._pool.release(lane) if f.cancelled() else None
+            )
+            futures.append(future)
+        return futures
+
     # -- fetching --------------------------------------------------------------
     def get_range(self, url: str, start: int, end: int) -> bytes:
         """Fetch the inclusive byte range ``[start, end]``.
@@ -882,10 +925,15 @@ class PooledTransport:
             len(spans),
         )
         abort = threading.Event()
-        futures = [
-            self._exec.submit(self._fetch_span, url, spans[i], held[i], abort)
-            for i in range(1, len(spans))
-        ]
+        try:
+            futures = self._submit([
+                (held[i], self._fetch_span, url, spans[i], held[i], abort)
+                for i in range(1, len(spans))
+            ])
+        except BaseException:
+            abort.set()
+            self._pool.release(held[0])
+            raise
         parts: list[bytes] = [b""] * len(spans)
         try:
             # The calling thread takes span 0. Progress therefore never depends on a
@@ -955,11 +1003,11 @@ class PooledTransport:
         # Losers get a shortened read timeout: a copy still silent after this long was
         # never going to win, and its lane is worth more back in the pool.
         loser_timeout = (self.timeout[0], min(self.timeout[1], HEDGE_READ_TIMEOUT))
-        futures = [self._exec.submit(self._one_shot, url, (start, end), held[0], abort)]
-        futures += [
-            self._exec.submit(self._one_shot, url, (start, end), lane, abort, loser_timeout)
-            for lane in held[1:]
-        ]
+        futures = self._submit([
+            (lane, self._one_shot, url, (start, end), lane, abort,
+             loser_timeout if i else None)
+            for i, lane in enumerate(held)
+        ])
 
         pending = set(futures)
         errors: list[Exception] = []
@@ -1050,7 +1098,7 @@ class PooledTransport:
                 self._pool.release(lane)
 
         abort = threading.Event()
-        futures = [self._exec.submit(self._head_race_one, url, lane, abort) for lane in held]
+        futures = self._submit([(lane, self._head_race_one, url, lane, abort) for lane in held])
         pending = set(futures)
         errors: list[Exception] = []
         try:

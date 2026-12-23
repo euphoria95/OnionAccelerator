@@ -648,3 +648,68 @@ def test_racing_under_load_never_hands_one_lane_to_two_callers(server, fixtures,
         assert _all_lanes_come_back(t)
     finally:
         t.close()
+
+
+# ----------------------------------------------------------------- letting go
+
+
+@pytest.mark.parametrize("silent", [False, True])
+@pytest.mark.parametrize("endpoints, circuits", [(4, 1), (1, 4)])
+def test_close_releases_every_thread_still_fetching(
+    server, monkeypatch, endpoints, circuits, silent
+):
+    """A program that had its answer used to sit for minutes on a prefetch it had dropped.
+
+    Lanes checked out for work that never started were lost, and the next prefetch then
+    waited out ``LANE_WAIT_TIMEOUT`` for one, on a thread the interpreter joins at exit.
+    """
+    from rvtree.transport import gate
+
+    if silent and endpoints == 1:
+        pytest.skip("with one daemon a request runs inline and ends with its read timeout")
+    hold = threading.Event()
+    real = gate.get
+
+    def get(session, url, **kwargs):
+        hold.wait(30 if silent else 0.3)
+        return real(session, url, **kwargs)
+
+    monkeypatch.setattr("rvtree.transport.pooled.gate.get", get)
+    t = PooledTransport(
+        endpoints=["direct"] * endpoints, circuits_per_endpoint=circuits, hedge=1
+    )
+    url = f"{server.base}/test.multiblock.tar.xz"
+    outcomes = []
+
+    def prefetch():
+        for _ in range(3):
+            try:
+                t.get_range(url, 0, 3 * MIN_SPLIT - 1)
+                outcomes.append("whole")
+            except Exception as exc:  # noqa: BLE001 - which one is the point
+                outcomes.append(exc)
+
+    threads = [threading.Thread(target=prefetch, daemon=True) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    time.sleep(0.45)
+    began = time.monotonic()
+    t.close()
+    for thread in threads:
+        thread.join(5)
+    assert not any(thread.is_alive() for thread in threads)
+    assert time.monotonic() - began < 3
+    assert len(outcomes) == 9
+    hold.set()
+    assert _all_lanes_come_back(t)
+
+
+def test_a_closed_pool_turns_waiters_away_at_once():
+    pool = LanePool([Lane(0, Endpoint("a", None, "ua"), None)])
+    pool.acquire()
+    threading.Timer(0.1, pool.close).start()
+    began = time.monotonic()
+    with pytest.raises(TransportError, match="closed"):
+        pool.acquire()
+    assert time.monotonic() - began < 2
+    assert pool.try_acquire() is None
