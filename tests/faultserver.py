@@ -9,13 +9,15 @@ lane slow, because every lane pins its own.
 
 Faults are callables `(Req) -> Optional[Fault]`, tried in order for every request; the
 first answer wins, and a callable may also have side effects (call `swap()`), which is how
-a test flips the file under a transfer after N requests. The five faults the engine has
+a test flips the file under a transfer after N requests. The faults the engine has
 to survive:
 
   Stall(after, seconds)   stop sending after `after` body bytes, for `seconds`
   Drop(after)             close the connection after `after` body bytes
   Status200()             answer a ranged request with 200 and the whole entity
   Html200()               answer with 200 and a small HTML error page
+  Hangup()                close the connection without answering at all, which is what a
+                          site that is restarting looks like from the far end of a circuit
   (swap)                  change ETag and content under the client's feet
 """
 
@@ -117,6 +119,11 @@ class Status200:
 
 @dataclasses.dataclass
 class Html200:
+    pass
+
+
+@dataclasses.dataclass
+class Hangup:
     pass
 
 
@@ -232,6 +239,14 @@ class FaultServer:
             h.send_error(404)
             return
         size = source.size
+
+        if isinstance(fault, Hangup):
+            h.close_connection = True
+            try:
+                h.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            return
 
         if isinstance(fault, Html200) and not head:
             page = b"<html><body>502 upstream is busy, try again</body></html>"

@@ -31,6 +31,7 @@ import fullhelp
 # verification is off on purpose, since an onion address authenticates the peer.
 from oacore import common as _common, config as _config, download as _download
 from oacore import engine as _engine, farm as _farm, sizeprobe as _sizeprobe
+from oacore import farm_process, torcontrol  # noqa: F401  (torcontrol is re-exported)
 from oacore.config import (
     MAX_WORKERS, BASE_PORT, CHUNK_SIZE, MIN_PARTIAL_CHUNK_SIZE, REQUEST_TIMEOUT,
     TRANSFER_TIMEOUT, USERAGENTS_FILE, URLS_FILE, DOWNLOAD_DIR,
@@ -63,10 +64,12 @@ from oacore.farm import (
     TOR_INSTANCE_PREFIX, FARM_RE, FARM_RESERVED, TOR_INSTANCES_DIR, TOR_LIB_DIR,
     TOR_RUN_DIR, BOOTSTRAP_TIMEOUT, FARM_RESTART_STAGGER, FARM_TUNE_SAFE,
     FARM_TUNE_PROFILES, FARM_TUNE_SOCKS_FLAGS, FARM_TUNE_HEADER, assert_farm_name,
-    _run, _write_root_file, farm_instance_name, farm_preflight, farm_mem_budget,
-    render_torrc, farm_tune_of, _read_torrc, _socks_line, torrc_apply_action,
-    bootstrap_percent, wait_bootstrap, farm_up, farm_instances_on_disk,
-    systemd_active, farm_status, farm_down, farm_destroy, run_farm_action,
+    _run, _write_root_file, farm_instance_name, farm_preflight,
+    warn_if_tor_lacks_pow, farm_mem_budget, render_torrc, tune_block, farm_tune_of,
+    _read_torrc, _socks_line, torrc_apply_action, bootstrap_percent, wait_bootstrap,
+    farm_up, farm_instances_on_disk, systemd_active, farm_status, farm_down,
+    farm_destroy, FARM_BACKENDS, FarmBackend, SystemdBackend, select_backend,
+    get_backend, run_farm_action,
 )
 
 
@@ -83,7 +86,12 @@ def generate_job_id():
     return f"{ts}_{rnd}"
 
 
-def setup_logging():
+def setup_logging(console=None):
+    """Log to a file and to `console` (stdout by default).
+
+    The modes whose stdout is their result, tree and index, pass stderr: `-f ndjson`,
+    `--format json` and an extracted member are read by another program or saved to a file.
+    """
     global JOB_ID
     JOB_ID = generate_job_id()
     logger.setLevel(logging.DEBUG)
@@ -95,7 +103,7 @@ def setup_logging():
     fh.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
     logger.addHandler(fh)
 
-    ch = logging.StreamHandler(sys.stdout)
+    ch = logging.StreamHandler(console or sys.stdout)
     ch.setLevel(logging.INFO)
     ch.setFormatter(logging.Formatter('[%(levelname)s] %(message)s'))
     logger.addHandler(ch)
@@ -466,6 +474,30 @@ def resolve_tree_endpoints(args, urls):
     return []
 
 
+def _tree_transport_options(rv_args):
+    """The connection flags among rvtree's arguments.
+
+    rvtree reads them when it builds its own transport. Here it is handed one, so whatever
+    is not picked up at this point is accepted and does nothing.
+    """
+    p = argparse.ArgumentParser(add_help=False, allow_abbrev=False, usage=argparse.SUPPRESS)
+    p.add_argument("--hedge", type=int, default=TREE_HEDGE)
+    p.add_argument("--circuits-per-endpoint", type=int, default=TREE_CIRCUITS_PER_ENDPOINT)
+    p.add_argument("--timeout", type=int, default=REQUEST_TIMEOUT * 6)
+    p.add_argument("--retries", type=int)
+    p.add_argument("--user-agents")
+    p.add_argument("--verify-tls", action="store_true")
+    p.add_argument("--ca-bundle")
+    for replaced in ("--proxy", "--endpoints", "--endpoint-file", "--circuits"):
+        p.add_argument(replaced)
+    options = p.parse_known_args(rv_args)[0]
+    for name in ("proxy", "endpoints", "endpoint_file", "circuits"):
+        if getattr(options, name) is not None:
+            logger.warning(f"--{name.replace('_', '-')} has no effect under --mode tree, which "
+                           f"uses the farm (see --base-port, --count and --external).")
+    return options
+
+
 def tree_mode(rv_args, proxies, retries=DEFAULT_RETRIES, sink=None):
     """Run one rvtree invocation over the resolved endpoints. Returns rvtree's exit code.
 
@@ -485,15 +517,18 @@ def tree_mode(rv_args, proxies, retries=DEFAULT_RETRIES, sink=None):
         os.makedirs(LOGS_DIR, exist_ok=True)
         rv_args += ["--log-file", os.path.join(LOGS_DIR, f"rvtree_{JOB_ID}.log")]
 
+    options = _tree_transport_options(rv_args)
     try:
         transport = PooledTransport(
             endpoints=proxies,
-            circuits_per_endpoint=TREE_CIRCUITS_PER_ENDPOINT,
-            user_agents=load_user_agents(),
-            timeout=(REQUEST_TIMEOUT, REQUEST_TIMEOUT * 6),
-            retries=retries,
-            verify=False,          # onion services are their own authentication
-            hedge=TREE_HEDGE,
+            circuits_per_endpoint=options.circuits_per_endpoint,
+            user_agents=load_user_agents(options.user_agents) if options.user_agents
+            else load_user_agents(),
+            timeout=(REQUEST_TIMEOUT, options.timeout),
+            retries=retries if options.retries is None else options.retries,
+            # Off unless asked for: onion services are their own authentication.
+            verify=options.ca_bundle or options.verify_tls,
+            hedge=options.hedge,
         )
     except Exception as e:
         logger.error(f"Could not build the pooled transport: {e}")
@@ -514,6 +549,66 @@ def tree_mode(rv_args, proxies, retries=DEFAULT_RETRIES, sink=None):
                               "stopped_because": "finished" if code == 0 else "failed",
                               "bytes_fetched": transport.bytes_fetched,
                               "requests": transport.requests_made})
+
+
+# =========== PERSISTENT INDEX (--mode index) ===========
+# The index/ package: a SQLite store of every path a crawl or archive walk listed, with
+# rule-based scores, a diff between sightings, and a hand-off to the download engine. It
+# is standard library only, so unlike crawl and tree it cannot fail to import on a host
+# that has installed nothing; the shim exists to keep the failure message in one place.
+def _import_index():
+    try:
+        from index import cli as index_cli
+        return index_cli
+    except ImportError as e:                          # pragma: no cover - ships with this script
+        logger.error(f"--mode index needs the index package ({e}). Expected it next to "
+                     f"this script; it has no third-party dependencies.")
+        return None
+
+
+class IndexHooks:
+    """What `--mode index fetch` needs from the rest of the program, handed in so that the
+    index package itself never imports the download engine or a proxy list.
+
+    Endpoints are resolved once, on first use, the way tree and crawl resolve them (--socks,
+    --external, the farm probe, a local client): an action that only reads the index never
+    opens a socket. The engine options are the ones the download modes take, so
+    '--piece-size 8M --circuits-per-endpoint 4 fetch --min-score 70' means what it says.
+    """
+
+    def __init__(self, args):
+        self.args = args
+        self.out_dir = DOWNLOAD_DIR
+        self.engine_options = {
+            "retries": args.retries, "piece_size": args.piece_size, "fresh": args.fresh,
+            "circuits_per_endpoint": args.circuits_per_endpoint, "job_id": JOB_ID,
+        }
+        self._proxies = None
+
+    def _endpoints(self, urls):
+        if self._proxies is None:
+            self._proxies = resolve_crawl_endpoints(self.args, urls)
+            if not self._proxies:
+                raise RuntimeError("no usable SOCKS5 proxy: start a farm, or pass --socks "
+                                   "host:port or --external")
+        return self._proxies
+
+    def download(self, urls, **options):
+        return multi_download_mode(urls, self._endpoints(urls),
+                                   **{**self.engine_options, **options})
+
+    def extract(self, archive_url, member, dest, max_fetch_mib):
+        # `extract` does not replace a file unless forced, and forcing it would lift the
+        # limit too. Fetching again (--again) is meant to replace: do that part here.
+        fresh = dest + ".new"
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(fresh)
+        code = tree_mode(["extract", archive_url, member, "-o", fresh,
+                          "--max-fetch", str(max_fetch_mib)],
+                         self._endpoints([archive_url]), retries=self.args.retries)
+        if code == 0:
+            os.replace(fresh, dest)
+        return code == 0
 
 
 # =========== STREAMING API (--stream) ===========
@@ -948,6 +1043,14 @@ def crawl_mode(urls, proxies, args, sink=None):
     except ValueError as e:                           # an unknown --profile, or a bad template
         logger.error(f"{e}")
         return 1
+    # Where an endpoint is an instance of the process farm, its tor can say how many
+    # circuits it held. A crawl that went quiet on one endpoint reads differently when
+    # that endpoint had three built circuits than when it had none. Best effort: it is
+    # telemetry, and never costs the run its exit code.
+    try:
+        farm_process.annotate_stats(os.path.join(out_dir, "stats.json"), proxies)
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"no circuit counts for stats.json: {e!r}")
     # Held until this function actually returns rather than published here: with
     # --download the process keeps pulling bytes for hours after the crawl stops, and a
     # consumer told the run ended while the job is still working cannot tell a finished
@@ -1006,12 +1109,19 @@ def build_parser():
                "--full-help MODE narrows it to one."
     )
     parser.add_argument("--mode", choices=list(fullhelp.MODES), default=None,
-                        help="Mode: multi, partial, speedtest, tree, or crawl. 'tree' "
+                        help="Mode: multi, partial, speedtest, tree, crawl, or index. "
+                             "'index' keeps what crawls and archive walks found in one "
+                             "searchable, scored, diffable store: '--mode index ACTION ...' "
+                             "(see --full-help index). 'tree' "
                              "lists/extracts members of a huge remote archive over the "
                              "proxy pool without downloading it; everything after '--' is "
                              "passed to rvtree. 'crawl' recursively harvests 'Index of /' "
                              "open directories starting from the seed URLs. "
                              "Mutually exclusive with --farm.")
+    parser.add_argument("--index", metavar="PATH", default=None,
+                        help="The index file for --mode index (default: "
+                             "$ONIONACCELERATOR_INDEX, else ~/.local/share/onionaccelerator/"
+                             "index.db). Created 0600 in a 0700 directory.")
     parser.add_argument("--full-help", action=_FullHelpAction, metavar="MODE",
                         choices=list(fullhelp.TOPICS),
                         help="Print the long-form per-mode reference and exit. Give a "
@@ -1024,12 +1134,21 @@ def build_parser():
                              "the file entirely: URLs.txt is not read and need not exist. "
                              "Under --mode tree it becomes rvtree's URL argument, so "
                              "'--url X -- extract p' runs 'extract X p'.")
-    parser.add_argument("--farm", choices=["up", "status", "down", "destroy"], default=None,
-                        help="Manage a native Tor-instance farm (tor-instance-create + "
-                             "systemd, no Docker): 'up' creates/starts/bootstraps "
-                             "instances, 'status' reports them, 'down' stops them, "
-                             "'destroy' purges them. Only ever touches farm-owned "
-                             f"'{TOR_INSTANCE_PREFIX}NN' instances. Mutually exclusive with --mode.")
+    parser.add_argument("--farm", choices=["up", "status", "down", "destroy", "run"], default=None,
+                        help="Manage a farm of Tor instances (no Docker): 'up' creates/starts/"
+                             "bootstraps instances, 'status' reports them, 'down' stops them, "
+                             "'destroy' purges them, and 'run' (process backend) is 'up' "
+                             "that stays in the foreground, restarts what dies and stops "
+                             "cleanly on SIGTERM, for a container or a user service. Only "
+                             f"ever touches farm-owned '{TOR_INSTANCE_PREFIX}NN' instances. "
+                             "Mutually exclusive with --mode.")
+    parser.add_argument("--farm-backend", choices=list(FARM_BACKENDS), default=None,
+                        help="How the farm runs. 'systemd': tor-instance-create + tor@NN "
+                             "units, needs root, Debian/Ubuntu (what --farm always was). "
+                             "'process': plain 'tor -f' children under ~/.local/state/"
+                             "onionaccelerator/farm, any Linux or macOS user with a tor "
+                             "binary, health read from tor's control socket. Default: "
+                             "process unless run as root.")
     parser.add_argument("--count", type=int, default=MAX_WORKERS,
                         help=f"Number of farm instances for '--farm up' (default {MAX_WORKERS}).")
     parser.add_argument("--base-port", type=int, default=BASE_PORT,
@@ -1294,14 +1413,16 @@ def main(argv=None):
     # timestamped log file for a run that never happens. Nothing below logs before it.
     args, rv_args = parser.parse_known_args(argv)
 
-    setup_logging()
+    setup_logging(sys.stderr if args.mode in ("tree", "index") else None)
     logger.info(f"Starting OnionAccelerator with job_id={JOB_ID}")
 
     # argparse only consumes '--' when it has positionals to feed; this parser has none,
     # so the separator survives into the leftovers and would reach rvtree as a mode name.
     if "--" in rv_args:
         rv_args.remove("--")
-    if rv_args and args.mode != "tree":
+    # tree hands its leftovers to rvtree and index hands them to its own action parser;
+    # for every other mode a stray argument is still a typo and still an error.
+    if rv_args and args.mode not in ("tree", "index"):
         parser.error(f"unrecognized arguments: {' '.join(rv_args)}")
 
     # Listing the templates answers a question about this program, not about a target, so
@@ -1323,16 +1444,39 @@ def main(argv=None):
                      "daemons and discovers nothing. It applies to --mode crawl, "
                      "--mode tree and --detect.")
 
+    if args.farm_backend and not args.farm:
+        parser.error("--farm-backend only applies to --farm.")
+
+    if args.farm == "run" and select_backend(args.farm_backend) != "process":
+        parser.error("--farm run needs the process backend: the systemd backend is "
+                     "supervised by systemd itself. Pass --farm-backend process.")
+
     if args.farm_tune and args.farm != "up":
         parser.error("--farm-tune only applies to '--farm up', which is what writes the "
                      "torrc; '--farm status' shows the profile each instance runs.")
 
     # Farm management needs no URL list; run the action and exit.
     if args.farm:
-        run_farm_action(args.farm, args.count, args.base_port, args.bootstrap_timeout,
-                        tune=args.farm_tune or "off")
+        try:
+            run_farm_action(args.farm, args.count, args.base_port, args.bootstrap_timeout,
+                            tune=args.farm_tune or "off", backend=args.farm_backend)
+        except farm_process.FarmError as e:
+            logger.error(f"--farm {args.farm}: {e}")
+            sys.exit(1)
         logger.info("OnionAccelerator farm action finished.")
         return
+
+    # The index reads and writes a file and, for `fetch`, asks for proxies itself. It needs
+    # no URL list and must not resolve endpoints for an action like `diff`.
+    if args.mode == "index":
+        if args.stream:
+            parser.error("--stream has nothing to publish in --mode index: it consumes "
+                         "what other runs publish. To index a run live, start it with "
+                         "--stream and run '--mode index live --stream-url URL'.")
+        index_cli = _import_index()
+        if index_cli is None:
+            sys.exit(1)
+        sys.exit(index_cli.main(rv_args, index_path=args.index, hooks=IndexHooks(args)))
 
     # Tree mode takes its target from --url or the passed-through arguments, never from
     # URLs.txt. Injection happens before the emptiness check, so '--url X' alone is a
