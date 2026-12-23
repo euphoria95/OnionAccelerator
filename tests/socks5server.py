@@ -32,6 +32,7 @@ class Socks5Server:
         self.credentials: Counter[str] = Counter()
         self.targets: list[str] = []
         self._lock = threading.Lock()
+        self._open: set[socket.socket] = set()
         self._server: Optional[socketserver.ThreadingTCPServer] = None
 
     # ------------------------------------------------------------ lifecycle
@@ -41,12 +42,17 @@ class Socks5Server:
 
         class Handler(socketserver.BaseRequestHandler):
             def handle(self) -> None:
+                with outer._lock:
+                    outer._open.add(self.request)
                 try:
                     outer._serve(self.request)
                 except (OSError, ValueError, AssertionError, IndexError):
                     # A bare TCP probe that never speaks SOCKS (the crawler's own
                     # liveness check does exactly this) lands here. Not an error.
                     pass
+                finally:
+                    with outer._lock:
+                        outer._open.discard(self.request)
 
         class Server(socketserver.ThreadingTCPServer):
             allow_reuse_address = True
@@ -60,6 +66,18 @@ class Socks5Server:
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
+            self._server = None
+
+    def kill(self) -> None:
+        """Stop the way a killed daemon does: the port closes and every circuit drops."""
+        self.__exit__()
+        with self._lock:
+            victims = list(self._open)
+        for sock in victims:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     # ------------------------------------------------------------ accessors
 

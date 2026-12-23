@@ -18,14 +18,16 @@ import hashlib
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 
 import pytest
 
-from faultserver import (BytesSource, Drop, FaultServer, Html200, PatternSource, Stall,
+from faultserver import (BytesSource, Drop, FaultServer, Hangup, Html200, PatternSource, Stall,
                          Status200)
 from oacore import engine
 from socks5server import Socks5Server
@@ -281,6 +283,107 @@ def test_a_stalled_piece_times_out_and_is_retried(tmp_path, server, source):
     result = fetch(server, out, timeout=(2, 1))
     assert result.ok and sha(out) == source.sha256()
     assert stalled
+
+
+# --------------------------------------------------------------------- a lane that is gone
+
+
+def closed_port():
+    """A loopback port nothing listens on: a SOCKS daemon that has been stopped."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def test_a_dead_daemon_does_not_fail_the_download(tmp_path, source):
+    """One of four daemons is gone; the other three are busy when its piece fails.
+
+    The regression: the freed dead lane was the only idle one, so the piece was handed
+    straight back to it, three refusals took milliseconds, and the job gave up.
+    """
+    out = tmp_path / "got.bin"
+    with FaultServer({NAME: source}) as server, Socks5Server() as a, Socks5Server() as b, \
+            Socks5Server() as c:
+        server.throttle = lambda ua: 1_000_000
+        live = [s.address for s in (a, b, c)]
+        result = fetch(server, out, endpoints=live + [f"127.0.0.1:{closed_port()}"])
+    assert result.ok, result.reason
+    assert sha(out) == source.sha256()
+    assert 3 not in result.pieces_by_lane
+
+
+def test_one_live_daemon_among_many_dead_ones_still_finishes(tmp_path, source):
+    """More dead daemons than a piece has retries: refusals are the lanes' fault."""
+    out = tmp_path / "got.bin"
+    with FaultServer({NAME: source}) as server, Socks5Server() as live:
+        dead = [f"127.0.0.1:{closed_port()}" for _ in range(5)]
+        result = fetch(server, out, endpoints=dead + [live.address])
+    assert result.ok, result.reason
+    assert sha(out) == source.sha256()
+
+
+def test_a_daemon_that_dies_mid_transfer_does_not_fail_the_download(tmp_path, source):
+    out = tmp_path / "got.bin"
+    with FaultServer({NAME: source}) as server, Socks5Server() as a, Socks5Server() as b:
+        server.throttle = lambda ua: 1_000_000
+        victim = Socks5Server()
+        victim.__enter__()
+        stopped = []
+
+        def stop_after_five(req):
+            if len(server.log) == 5 and not stopped:
+                stopped.append(True)
+                threading.Thread(target=victim.kill).start()
+        server.faults.append(stop_after_five)
+        result = fetch(server, out, endpoints=[s.address for s in (a, victim, b)])
+    assert stopped and result.ok, result.reason
+    assert sha(out) == source.sha256()
+
+
+def test_a_site_that_goes_away_for_a_moment_does_not_fail_the_download(tmp_path, source):
+    """A server restart: every lane is refused at once, then everything works again."""
+    out = tmp_path / "got.bin"
+    with FaultServer({NAME: source}) as server, Socks5Server() as a, Socks5Server() as b:
+        down_until = []
+
+        def outage(req):
+            if req.start is None:
+                return None
+            if len(server.ranged()) == 4 and not down_until:
+                down_until.append(time.monotonic() + 2.0)
+            if down_until and time.monotonic() < down_until[0]:
+                return Hangup()
+            return None
+        server.faults.append(outage)
+        result = fetch(server, out, endpoints=[s.address for s in (a, b)])
+    assert down_until and result.ok, result.reason
+    assert sha(out) == source.sha256()
+
+
+def test_a_site_that_never_comes_back_fails_and_stays_resumable(tmp_path, source):
+    """Patience is bounded: with every lane refused the job ends, and keeps its pieces."""
+    out = tmp_path / "got.bin"
+    with FaultServer({NAME: source}) as server:
+        server.faults.append(lambda r: Hangup() if r.start is not None
+                             and len(server.ranged()) > 4 else None)
+        started = time.monotonic()
+        result = fetch(server, out, lanes=3, outage_grace=1.5)
+        took = time.monotonic() - started
+        assert not result.ok and 1.0 < took < 15
+        assert os.path.exists(str(out) + ".oa-state")
+        server.faults.clear()
+        again = fetch(server, out, lanes=3)
+    assert again.ok and again.pieces_resumed >= 1 and sha(out) == source.sha256()
+
+
+def test_a_dead_daemon_at_the_size_probe_does_not_cost_the_pieces(tmp_path, source):
+    """The probe asked one lane; if that lane was dead the whole file went down one circuit
+    with nothing to resume. It asks another lane instead."""
+    out = tmp_path / "got.bin"
+    with FaultServer({NAME: source}) as server, Socks5Server() as live:
+        result = fetch(server, out, endpoints=[f"127.0.0.1:{closed_port()}",
+                                               live.address])
+    assert result.ok and result.pieces_total == 13, result.reason
 
 
 def test_an_html_error_page_served_with_200_is_never_written_into_the_file(
