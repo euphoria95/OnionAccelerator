@@ -72,6 +72,10 @@ a version.
 - Sparse members of a tar are extracted with their holes; the raw data used to come out.
 
 ### Fixed
+- **One slow circuit no longer holds up a whole archive walk.** `--mode tree` waited for a
+  piece on a trickling circuit for as long as it took, since bytes kept arriving and no
+  timeout fired. A request that takes over three times as long as its peers is now raced on
+  another daemon, and the slow lane gets a new circuit.
 - **A proxy whose daemon is down no longer fails the download.** Its pieces go to the other
   lanes, it is tried again after a growing pause, and only when every proxy has refused
   connections for a minute is the file given up (still resumable).

@@ -20,7 +20,12 @@ elsewhere. Three regimes fall out of one axis, the number of bytes asked for:
 * 1 MiB and over — **split**, using OnionAccelerator's own size-aware formula. An xz
   block or a solid 7z folder arrives on every lane at once.
 
-All three are invisible to callers: ``get_range`` has the same signature and the same
+Plain and split requests are also **raced when late**: one that has run for several times
+what its peers needed gets a second copy on an idle lane of another daemon, and the first
+whole answer wins. A circuit seldom dies outright; it trickles, every read arrives in time,
+and no read timeout ever fires while the whole walk waits behind it.
+
+All of this is invisible to callers: ``get_range`` has the same signature and the same
 guarantees it always had.
 """
 
@@ -30,8 +35,10 @@ import dataclasses
 import logging
 import os
 import secrets
+import statistics
 import threading
 import time
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Collection, Optional, Sequence, Union
 from urllib.parse import urlsplit, urlunsplit
@@ -76,6 +83,17 @@ DEFAULT_HEAD_RACE = 3
 # A hedge copy that has not answered in this long has already lost; capping its read
 # timeout returns the lane to the pool instead of leaving it parked behind a stalled exit.
 HEDGE_READ_TIMEOUT = 30
+
+# When a request counts as late: RACE_FACTOR times what its peers lately needed for as many
+# bytes, and never before RACE_FLOOR seconds. Relative on purpose: when every circuit is
+# slow none of them is late, and a second copy would only take bandwidth from the first.
+# Until RACE_PEERS requests have finished there is nothing to compare with, hence RACE_BLIND.
+RACE_FACTOR = 3.0
+RACE_FLOOR = 3.0
+RACE_BLIND = 15.0
+RACE_PEERS = 3
+RACE_COPIES = 3
+RACE_TICK = 0.25
 
 # How long a caller will wait for any lane to come free before giving up. Every holder is
 # bounded by its own request timeout, so this only fires if something is genuinely wedged.
@@ -356,6 +374,28 @@ class LanePool:
             return dict(self._taken)
 
 
+class _Attempt:
+    """One request running in a thread of its own, so that its caller can stop waiting.
+
+    Doubles as the ``abort`` that ``_one_request`` watches: set when the whole range is
+    abandoned, or when this copy alone has lost its race.
+    """
+
+    def __init__(self, lane: Lane, abort: threading.Event):
+        self.lane = lane
+        self.started = time.monotonic()
+        self.received = 0
+        self.late = False
+        self.done = False
+        self.dropped = False
+        self.body = b""
+        self.error: Optional[BaseException] = None
+        self._abort = abort
+
+    def is_set(self) -> bool:
+        return self.dropped or self._abort.is_set()
+
+
 class PooledTransport:
     """Range engine over many endpoints. Drop-in for ``tor.Transport``.
 
@@ -438,6 +478,9 @@ class PooledTransport:
         self.bytes_inflight = 0
         self._active = 0
         self._busy_since = 0.0
+        # What recent requests needed: seconds for a small one, seconds per byte for the rest.
+        self._small: deque[float] = deque(maxlen=32)
+        self._bulk: deque[float] = deque(maxlen=32)
 
     # -- surface ---------------------------------------------------------------
     @property
@@ -504,7 +547,9 @@ class PooledTransport:
                 self.seconds_transferring += time.monotonic() - self._busy_since
 
     # -- one HTTP request ------------------------------------------------------
-    def _drain(self, response: requests.Response, abort: threading.Event, want: int) -> bytes:
+    def _drain(
+        self, response: requests.Response, abort: Union[threading.Event, _Attempt], want: int
+    ) -> bytes:
         """Read a body in chunks, publishing what has arrived and watching for an abort.
 
         The chunking is what keeps a progress bar moving through a multi-megabyte block;
@@ -519,6 +564,8 @@ class PooledTransport:
                     raise TransportError("abandoned: a sibling sub-range already failed")
                 chunks.append(chunk)
                 received += len(chunk)
+                if isinstance(abort, _Attempt):
+                    abort.received = received
                 self._inflight(len(chunk))
                 if received > want:
                     # A body with no end, or a compressed one that inflates. Either would
@@ -534,7 +581,7 @@ class PooledTransport:
         start: int,
         end: int,
         lane: Lane,
-        abort: threading.Event,
+        abort: Union[threading.Event, _Attempt],
         timeout: Optional[tuple[int, int]] = None,
     ) -> bytes:
         """Fetch one absolute range on one lane. Never retries; the caller decides that."""
@@ -580,6 +627,11 @@ class PooledTransport:
             raise TransportError(f"short range response: asked {want} bytes, got {len(body)}")
         elapsed = max(time.monotonic() - t0, 1e-6)
         self._account_bytes(len(body))
+        with self._lock:
+            if want <= HEDGE_MAX_BYTES:
+                self._small.append(elapsed)
+            else:
+                self._bulk.append(elapsed / want)
         log.debug(
             "got  bytes=%d-%d: %s in %.2fs (%s/s) on lane %d",
             start,
@@ -590,6 +642,121 @@ class PooledTransport:
             lane.index,
         )
         return body
+
+    # -- one range, raced once it is late --------------------------------------
+    def _usual(self, want: int) -> Optional[float]:
+        """Seconds a request for ``want`` bytes has lately been taking, once that is known."""
+        with self._lock:
+            peers = list(self._small if want <= HEDGE_MAX_BYTES else self._bulk)
+        if len(peers) < RACE_PEERS:
+            return None
+        return statistics.median(peers) * (1 if want <= HEDGE_MAX_BYTES else want)
+
+    def _is_late(self, attempt: _Attempt, want: int) -> bool:
+        elapsed = time.monotonic() - attempt.started
+        usual = self._usual(want)
+        if usual is None:
+            return elapsed > RACE_BLIND
+        if elapsed <= max(RACE_FLOOR, RACE_FACTOR * usual):
+            return False
+        # Nearly there: a fresh copy would arrive second.
+        got = attempt.received
+        return got == 0 or elapsed * (want - got) / got > usual
+
+    def _raced(self, url: str, start: int, end: int, lane: Lane, abort: threading.Event) -> bytes:
+        """One attempt at a range, with another copy on another daemon if it runs late.
+
+        Takes ownership of ``lane``. Only idle lanes are enlisted, so a busy pool never
+        queues behind a race. A late copy that loses gives its lane back at once, on a new
+        circuit: the old one may sit in a read for the whole timeout, and handing the same
+        slow path out again is what made one bad circuit hold up a walk over and over.
+        """
+        want = end - start + 1
+        changed = threading.Condition()
+        running: list[_Attempt] = []
+        tried: set[str] = set()
+
+        def work(attempt: _Attempt, circuit: Circuit) -> None:
+            try:
+                attempt.body = self._one_request(url, start, end, attempt.lane, attempt)
+            except BaseException as exc:  # noqa: BLE001 - handed to the waiting caller
+                attempt.error = exc
+            with changed:
+                attempt.done = True
+                dropped = attempt.dropped
+                changed.notify_all()
+            if dropped and attempt.late:
+                circuit.session.close()     # the lane has moved on to another circuit
+            elif dropped:
+                self._pool.release(attempt.lane)
+
+        def launch(on: Lane) -> None:
+            attempt = _Attempt(on, abort)
+            tried.add(on.endpoint.address)
+            running.append(attempt)
+            # Daemon threads: a copy stuck in a read must not hold up the end of the program.
+            threading.Thread(
+                target=work, args=(attempt, on.circuit), name=f"rv-lane-{on.index}", daemon=True
+            ).start()
+
+        def drop(attempt: _Attempt) -> None:
+            with changed:
+                attempt.dropped = not attempt.done
+            # ``dropped``, not ``done``: a copy that ends from here on releases itself.
+            if not attempt.dropped:
+                self._pool.release(attempt.lane)
+            elif attempt.late:
+                old = attempt.lane
+                old.circuit = _IsolatedCircuit(
+                    old.index, old.endpoint.proxy_url, old.endpoint.user_agent,
+                    self.timeout, self.verify,
+                )
+                self._pool.release(old)
+
+        launch(lane)
+        try:
+            while True:
+                with changed:
+                    finished = next((a for a in running if a.done), None)
+                    if finished is None:
+                        changed.wait(RACE_TICK)
+                        finished = next((a for a in running if a.done), None)
+                if finished is not None:
+                    error = finished.error
+                    if error is None:
+                        self._pool.mark_alive(finished.lane.endpoint)
+                        return finished.body
+                    if isinstance(error, (RangeNotHonoured, requests.exceptions.SSLError)):
+                        raise error     # a verdict on the server, not on this lane
+                    running.remove(finished)
+                    if not abort.is_set():
+                        self._pool.mark_dead(finished.lane.endpoint)
+                        finished.lane.circuit.rotate()
+                    self._pool.release(finished.lane)
+                    if not running:
+                        raise error
+                elif abort.is_set():
+                    raise TransportError("abandoned: a sibling sub-range already failed")
+                elif len(running) < RACE_COPIES and self._is_late(running[-1], want):
+                    late = running[-1]
+                    late.late = True
+                    spare = self._pool.try_acquire(exclude=tried, strict=True)
+                    if spare is not None:
+                        log.debug(
+                            "bytes=%d-%d is late on lane %d (%s of %s in %.1fs); "
+                            "racing it on lane %d",
+                            start,
+                            end,
+                            late.lane.index,
+                            human_bytes(late.received),
+                            human_bytes(want),
+                            time.monotonic() - late.started,
+                            spare.index,
+                        )
+                        launch(spare)
+        finally:
+            for attempt in running:
+                drop(attempt)
 
     # -- one span, with failover ----------------------------------------------
     def _fetch_span(
@@ -616,8 +783,14 @@ class PooledTransport:
                     raise TransportError("abandoned: a sibling sub-range already failed")
                 if lane is None:
                     lane = self._pool.acquire(exclude=last_endpoint)
+                # With one daemon there is nowhere to race to, so no thread is spent on it.
+                raced = self.daemons > 1
+                used = lane
                 try:
-                    body = self._one_request(url, start, end, lane, abort)
+                    if raced:
+                        lane = None     # _raced gives it back, whatever happens
+                        return self._raced(url, start, end, used, abort)
+                    body = self._one_request(url, start, end, used, abort)
                 except RangeNotHonoured:
                     abort.set()
                     raise
@@ -625,27 +798,28 @@ class PooledTransport:
                     # A rejected certificate is a verdict, not a hiccup: retrying only
                     # adds delay to an answer that will not change.
                     abort.set()
-                    raise _request_error(exc, url, lane.circuit.verify) from exc
+                    raise _request_error(exc, url, self.verify) from exc
                 except Exception as exc:  # noqa: BLE001 - retry on any transport failure
                     last_error = exc
-                    last_endpoint = lane.endpoint
+                    last_endpoint = used.endpoint
                     log.warning(
                         "range %d-%d failed on lane %d (%s): %s; "
                         "parking that endpoint, attempt %d of %d",
                         start,
                         end,
-                        lane.index,
-                        lane.endpoint.address,
+                        used.index,
+                        used.endpoint.address,
                         exc,
                         attempt + 1,
                         self.retries,
                     )
-                    self._pool.mark_dead(lane.endpoint)
-                    lane.circuit.rotate()
-                    # Release before re-acquiring. No thread ever holds a lane while
-                    # waiting for another, which is what makes the pool deadlock-free.
-                    self._pool.release(lane)
-                    lane = None
+                    if not raced:
+                        self._pool.mark_dead(used.endpoint)
+                        used.circuit.rotate()
+                        # Release before re-acquiring. No thread ever holds a lane while
+                        # waiting for another, which is what makes the pool deadlock-free.
+                        self._pool.release(used)
+                        lane = None
                     if self.lanes == 1 and attempt + 1 < self.retries:
                         # Nowhere else to go, so back off. With more than one endpoint,
                         # switching endpoint already changes the guard and the path, and
@@ -653,7 +827,7 @@ class PooledTransport:
                         time.sleep(1.5 * (attempt + 1))
                     continue
                 else:
-                    self._pool.mark_alive(lane.endpoint)
+                    self._pool.mark_alive(used.endpoint)
                     return body
             raise TransportError(
                 f"range {start}-{end} failed after {self.retries} attempts: {last_error}"

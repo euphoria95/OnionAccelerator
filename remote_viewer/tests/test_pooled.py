@@ -447,3 +447,204 @@ def test_many_threads_can_share_one_pool(pooled, server, fixtures):
     for t in threads:
         t.join()
     assert not errors
+
+
+# ----------------------------------------------------------------- a late request is raced
+
+
+class _Trickle:
+    """A TCP relay in front of the range server that lets a body through drop by drop.
+
+    That is what a bad circuit does: every read arrives well inside the read timeout, so
+    nothing ever fails, and the whole is still many times slower than its peers.
+    """
+
+    def __init__(self, port, first=2048, step=1024, pause=0.1):
+        import socket
+
+        self.up, self.first, self.step, self.pause = port, first, step, pause
+        self.hits, self.closed = 0, threading.Event()
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        import socket
+
+        with conn, socket.create_connection(("127.0.0.1", self.up)) as up:
+            while request := conn.recv(65536):
+                self.hits += 1
+                up.sendall(request)
+                n = self.first
+                try:
+                    while data := up.recv(n):
+                        conn.sendall(data)
+                        n = self.step
+                        if self.closed.wait(self.pause):
+                            return
+                except OSError:
+                    return
+
+
+@pytest.fixture
+def slow_lane(server, monkeypatch):
+    """Three daemons, of which the first trickles. Lanes differ only in where they connect."""
+    from rvtree.transport import gate, pooled as module
+
+    relay = _Trickle(server.port)
+    t = PooledTransport(endpoints=["direct"] * 3, hedge=1)
+    bad = t._pool._lanes[0]
+    first = bad.circuit
+    real = gate.get
+
+    def get(session, url, **kwargs):
+        if session is first.session:
+            url = url.replace(f":{server.port}/", f":{relay.port}/")
+        return real(session, url, **kwargs)
+
+    monkeypatch.setattr(module.gate, "get", get)
+    monkeypatch.setattr(module, "RACE_FLOOR", 0.3)
+    monkeypatch.setattr(module, "RACE_BLIND", 0.6)
+    monkeypatch.setattr(module, "RACE_TICK", 0.02)
+    yield t, relay, first
+    relay.closed.set()
+    relay.sock.close()
+    t.close()
+
+
+def _all_lanes_come_back(t, within=5.0):
+    deadline = time.monotonic() + within
+    while len(t._pool._free) < t.lanes and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return len(t._pool._free) == t.lanes
+
+
+def test_a_trickling_split_piece_is_raced_and_the_bytes_are_right(slow_lane, server, fixtures):
+    t, relay, first = slow_lane
+    want = 3 * MIN_SPLIT
+    with open(f"{fixtures}/test.multiblock.tar.xz", "rb") as fh:
+        expected = fh.read(want)
+    assert len(expected) == want
+    began = time.monotonic()
+    assert t.get_range(f"{server.base}/test.multiblock.tar.xz", 0, want - 1) == expected
+    assert time.monotonic() - began < 5     # alone, that lane would need over 100 s
+    assert relay.hits == 1
+    assert t._pool._lanes[0].circuit is not first, "the slow circuit is still in the pool"
+    assert _all_lanes_come_back(t)
+
+
+def test_a_late_small_request_is_raced_before_there_are_peers_to_compare(slow_lane, server):
+    t, relay, _ = slow_lane
+    began = time.monotonic()
+    assert len(t.get_range(f"{server.base}/test.multiblock.tar.xz", 0, 199_999)) == 200_000
+    assert 0.5 < time.monotonic() - began < 5
+    assert relay.hits == 1 and _all_lanes_come_back(t)
+
+
+def test_a_late_request_with_no_idle_lane_is_left_alone(slow_lane, server):
+    t, relay, first = slow_lane
+    relay.step = 8192
+    lane = t._pool._pick(0, frozenset())
+    assert lane.index == 0
+    held = [t._pool.acquire(), t._pool.acquire()]
+    server.requests.clear()
+    body = t._raced(f"{server.base}/test.tar", 0, 65_535, lane, threading.Event())
+    assert len(body) == 65_536 and len(_ranges(server)) == 1
+    assert t._pool._lanes[0].circuit is first
+    for other in held:
+        t._pool.release(other)
+    assert _all_lanes_come_back(t)
+
+
+def test_requests_that_are_all_equally_slow_are_not_raced(server, monkeypatch):
+    from rvtree.transport import gate
+
+    real = gate.get
+    monkeypatch.setattr("rvtree.transport.pooled.RACE_FLOOR", 0.1)
+
+    def get(session, url, **kwargs):
+        time.sleep(0.4)
+        return real(session, url, **kwargs)
+
+    monkeypatch.setattr("rvtree.transport.pooled.gate.get", get)
+    t = PooledTransport(endpoints=["direct"] * 3, hedge=1)
+    try:
+        for i in range(6):
+            t.get_range(f"{server.base}/test.multiblock.tar.xz", i * 100_000, i * 100_000 + 99_999)
+        assert t.requests_made == 6
+    finally:
+        t.close()
+
+
+def test_when_the_racing_copy_fails_the_late_one_may_still_finish(slow_lane, server, monkeypatch):
+    t, relay, first = slow_lane
+    relay.step = 16_384
+    real = t._one_request
+
+    def only_the_slow_one(url, start, end, lane, abort, timeout=None):
+        if lane.index:
+            raise TransportError("this copy failed")
+        return real(url, start, end, lane, abort, timeout)
+
+    monkeypatch.setattr(t, "_one_request", only_the_slow_one)
+    lane = t._pool._pick(0, frozenset())
+    body = t._raced(f"{server.base}/test.multiblock.tar.xz", 0, 199_999, lane, threading.Event())
+    assert len(body) == 200_000
+    assert t._pool._lanes[0].circuit is first and _all_lanes_come_back(t)
+
+
+def test_when_the_second_copy_is_late_too_a_third_one_goes_out(slow_lane, server, monkeypatch):
+    t, _, _ = slow_lane
+    real = t._one_request
+
+    def only_the_third(url, start, end, lane, abort, timeout=None):
+        if lane.index == 1:
+            while not abort.is_set():
+                time.sleep(0.01)
+            raise TransportError("abandoned")
+        return real(url, start, end, lane, abort, timeout)
+
+    monkeypatch.setattr(t, "_one_request", only_the_third)
+    lane = t._pool._pick(0, frozenset())
+    assert lane.index == 0
+    body = t._raced(f"{server.base}/test.multiblock.tar.xz", 0, 199_999, lane, threading.Event())
+    assert len(body) == 200_000 and _all_lanes_come_back(t)
+
+
+def test_racing_under_load_never_hands_one_lane_to_two_callers(server, fixtures, monkeypatch):
+    """Everything counts as late here, so copies finish and are dropped at the same moment."""
+    from rvtree.transport import pooled as module
+
+    monkeypatch.setattr(module, "RACE_FLOOR", 0.0)
+    monkeypatch.setattr(module, "RACE_FACTOR", 0.0)
+    monkeypatch.setattr(module, "RACE_TICK", 0.0005)
+    t = PooledTransport(endpoints=["direct"] * 6, hedge=1)
+    released = t._pool.release
+
+    def release(lane):
+        assert lane.index not in t._pool._free, f"lane {lane.index} was released twice"
+        released(lane)
+
+    monkeypatch.setattr(t._pool, "release", release)
+    with open(f"{fixtures}/test.multiblock.tar.xz", "rb") as fh:
+        whole = fh.read()
+    try:
+        with ThreadPoolExecutor(4) as ex:
+            spans = [(i * 7919 % 900_000, 150_000) for i in range(200)]
+            for (at, n), body in zip(spans, ex.map(
+                lambda s: t.get_range(f"{server.base}/test.multiblock.tar.xz", s[0], s[0] + s[1] - 1),
+                spans,
+            )):
+                assert body == whole[at : at + n]
+        assert t.requests_made > 200, "nothing was raced"
+        assert _all_lanes_come_back(t)
+    finally:
+        t.close()
