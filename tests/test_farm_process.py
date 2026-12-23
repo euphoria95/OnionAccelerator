@@ -421,7 +421,7 @@ def test_the_systemd_backend_calls_the_functions_it_always_did(monkeypatch):
 def test_farm_up_through_main_uses_the_process_backend_for_an_ordinary_user(
         env, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(oa, "setup_logging", lambda: None)
+    monkeypatch.setattr(oa, "setup_logging", lambda console=None: None)
     monkeypatch.setattr(oa, "farm_up", lambda *a, **k: pytest.fail("systemd path was taken"))
     base = free_block(2)
     oa.main(["--farm", "up", "--count", "2", "--base-port", str(base),
@@ -458,7 +458,7 @@ def test_farm_run_stays_up_until_signalled_then_shuts_down_cleanly(env, tmp_path
 
 def test_run_is_not_available_for_the_systemd_backend(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(oa, "setup_logging", lambda: None)
+    monkeypatch.setattr(oa, "setup_logging", lambda console=None: None)
     with pytest.raises(SystemExit) as excinfo:
         oa.main(["--farm", "run", "--farm-backend", "systemd"])
     assert excinfo.value.code == 2

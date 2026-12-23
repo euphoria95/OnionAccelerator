@@ -83,6 +83,16 @@ python3 OnionAccelerator.py --mode tree -- list https://example.onion/backup.rar
 rvtree writes its own full debug log to `logs/rvtree_<job_id>.log` for every run. Add `-v`
 to watch the pipeline, or `-vv` for one line per range request.
 
+## Output and connection flags
+
+The listing or the extracted member is all that goes to stdout; log lines go to stderr. So
+`-- list -f ndjson > tree.ndjson` and `-- extract PATH > file` are clean.
+
+Of rvtree's connection options, `--hedge`, `--circuits-per-endpoint`, `--timeout`, `--retries`,
+`--user-agents`, `--verify-tls` and `--ca-bundle` work after `--`. The ones that choose a proxy
+(`--proxy`, `--endpoints`, `--endpoint-file`, `--circuits`) do not, because the farm is the
+proxy here; a warning says so.
+
 ## Limits
 
 An archive on a hostile server can lie about its own sizes, so there is a ceiling on what

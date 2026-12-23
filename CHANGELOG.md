@@ -75,6 +75,11 @@ a version.
 - **A proxy whose daemon is down no longer fails the download.** Its pieces go to the other
   lanes, it is tried again after a growing pause, and only when every proxy has refused
   connections for a minute is the file given up (still resumable).
+- `--mode tree` and `--mode index` log to stderr. Their log lines used to be mixed into the
+  listing, the JSON or the extracted file on stdout.
+- `--hedge`, `--circuits-per-endpoint`, `--timeout`, `--retries`, `--user-agents`,
+  `--verify-tls` and `--ca-bundle` after `--mode tree --` take effect; they were accepted and
+  ignored.
 - **The Docker image starts.** Its user could write neither `logs/` nor the farm's state
   directory, so the container exited at once.
 

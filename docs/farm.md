@@ -29,6 +29,12 @@ python3 OnionAccelerator.py --farm run --count 8
 sudo python3 OnionAccelerator.py --farm up --count 20 --farm-backend systemd
 ```
 
+**What `ok` means.** Tor has bootstrapped and its SOCKS port listens. It does not mean every
+onion service is reachable through it: in a test with 34 such instances, six did not reach
+one given service on the first try. The download modes cope by moving work to other lanes.
+`--farm run` restarts an instance whose process has *died*; one that is alive but hung is
+shown as not ok and left alone.
+
 **Health comes from tor, not from a log.** Each process-backend instance has a
 `ControlSocket` with cookie authentication, mode `0600` in a `0700` directory. `--farm up`
 waits for `GETINFO status/bootstrap-phase` to say `PROGRESS=100` and the SOCKS port to be
