@@ -77,6 +77,7 @@ class Stub:
         self.stop = threading.Event()
         self.cookie = secrets.token_bytes(32)
         self.lock = threading.Lock()
+        self.saving = threading.RLock()
         data = self.options.get("datadirectory", [None])[0]
         self.state_path = os.path.join(data, "stub-state.json") if data else None
 
@@ -84,10 +85,15 @@ class Stub:
         return (self.options.get(key) or [None])[0]
 
     def save_state(self):
-        if self.state_path:
-            with open(self.state_path, "w", encoding="utf-8") as fh:
+        if not self.state_path:
+            return
+        # The bootstrap thread and the signal handler both get here. Unserialised, the one
+        # that read its numbers first could write them last, and a reload would vanish.
+        with self.saving:
+            with open(self.state_path + ".tmp", "w", encoding="utf-8") as fh:
                 json.dump({"reloads": self.reloads, "newnyms": self.newnyms,
                            "progress": self.progress}, fh)
+            os.replace(self.state_path + ".tmp", self.state_path)
 
     def log(self, text):
         spec = self.first("log") or ""
@@ -271,7 +277,10 @@ def main(argv):
     signal.signal(signal.SIGHUP, reload)
     stub.log("Tor 0.4.8.12 (stub) running")
     threading.Thread(target=stub.bootstrap, daemon=True).start()
-    stub.stop.wait()
+    # Not one endless wait: now and then a signal is noted by Python but its handler does not
+    # run until this thread next wakes (seen on 3.11 and 3.14), which would be never.
+    while not stub.stop.wait(0.1):
+        pass
     for p in (pid_path, ctl_path):
         if p and os.path.exists(p):
             os.unlink(p)

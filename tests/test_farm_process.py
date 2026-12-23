@@ -264,6 +264,11 @@ def test_an_instance_that_is_already_running_is_left_alone_by_a_second_up(backen
     assert {n: pid_of(env, n) for n in pids} == pids
 
 
+def stub_reloads(path):
+    with open(path) as fh:
+        return json.load(fh)["reloads"]
+
+
 def test_a_changed_torrc_is_reloaded_in_place_and_a_changed_socks_line_restarts(backend, env):
     base = free_block(1)
     backend.up(count=1, base_port=base, timeout=20, tune="off")
@@ -279,7 +284,12 @@ def test_a_changed_torrc_is_reloaded_in_place_and_a_changed_socks_line_restarts(
     # Same SocksPort line, different tuning lines: SIGHUP, same process.
     backend.up(count=1, base_port=base, timeout=20, tune="onion-aggressive")
     assert pid_of(env, "oa00") == second
-    assert json.load(open(os.path.join(env, "oa00", "data", "stub-state.json")))["reloads"] == 1
+    # The signal is delivered, not answered: give the process a moment to act on it.
+    state = os.path.join(env, "oa00", "data", "stub-state.json")
+    deadline = time.monotonic() + 5
+    while (reloads := stub_reloads(state)) < 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert reloads == 1
 
 
 # ----------------------------------------------------------------- down / destroy
