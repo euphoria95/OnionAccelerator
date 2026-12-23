@@ -219,6 +219,39 @@ def test_a_gigabyte_tar_header_is_refused_before_it_is_fetched(kind):
     assert transport.largest <= MIB
 
 
+def test_a_long_tar_header_is_stopped_however_it_is_read():
+    """Newer Pythons read it in pieces, each of which looks harmless on its own."""
+    class Endless(MemTransport):
+        def get_range(self, url, start, end):
+            self.bytes_fetched += end - start + 1
+            return (self.data[start : end + 1]).ljust(end - start + 1, b"1")
+
+    transport = Endless(tar_header(b"h", tarfile.XHDTYPE, 1 << 30), size=1 << 31)
+    source = HttpRangeFile(transport, "u", size=1 << 31, budget=budget.Budget(max_metadata=8 * MIB))
+    with pytest.raises(BudgetExceeded, match="max-metadata"):
+        list(archive.list_archive(archive.Archive(source, "tar")))
+    assert transport.bytes_fetched < 20 * MIB
+
+
+def test_a_sparse_map_without_end_is_stopped():
+    pax = b"".join(b"%d %s\n" % (len(r) + 4, r) for r in
+                   (b"GNU.sparse.major=1", b"GNU.sparse.minor=0", b"GNU.sparse.name=s"))
+    head = (tar_header(b"p", tarfile.XHDTYPE, len(pax)) + pax.ljust(512, b"\0")
+            + tar_header(b"s", tarfile.REGTYPE, 1 << 30) + b"999999999\n")
+
+    class Endless(MemTransport):
+        def get_range(self, url, start, end):
+            self.bytes_fetched += end - start + 1
+            blob = self.data[start : end + 1]
+            return blob + (b"0\n" * ((end - start + 3) // 2))[: end - start + 1 - len(blob)]
+
+    transport = Endless(head, size=1 << 31)
+    source = HttpRangeFile(transport, "u", size=1 << 31, budget=budget.Budget(max_metadata=2 * MIB))
+    with pytest.raises(BudgetExceeded, match="max-metadata"):
+        list(archive.list_archive(archive.Archive(source, "tar")))
+    assert transport.bytes_fetched < 16 * MIB
+
+
 def test_a_gigabyte_zip_directory_is_refused_before_it_is_fetched():
     eocd = b"PK\x05\x06" + struct.pack("<HHHHIIH", 0, 0, 1, 1, 1 << 30, 0, 0)
 

@@ -26,6 +26,55 @@ BLOCK = 512
 USTAR_MAGICS = (b"ustar\x00", b"ustar ")
 
 
+class _HeaderReader:
+    """The file ``tarfile`` reads through, holding each member's headers to the limit.
+
+    A member can be preceded by an extended header of any declared size, and by a sparse
+    map of any length. Some Python releases read those in one piece and some a mebibyte at
+    a time, so it is the total since the last member that counts and not any single read.
+    Member data does not pass through here: ``tarfile`` seeks over it.
+    """
+
+    def __init__(self, fp):
+        self._fp = fp
+        self._budget = budget_mod.of(fp)
+        self._total = 0
+
+    def next_member(self) -> None:
+        self._total = 0
+
+    def read(self, n: int = -1) -> bytes:
+        self._budget.metadata(self._total + max(n, 0), "one tar header")
+        data = self._fp.read(n)
+        self._total += len(data)
+        return data
+
+    def seek(self, *args) -> int:
+        return self._fp.seek(*args)
+
+    def tell(self) -> int:
+        return self._fp.tell()
+
+
+# Headers that only describe the member after them, and are read whole.
+_EXTENDED = (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE,
+             tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK)
+
+
+def _checked_headers(budget: budget_mod.Budget) -> type[tarfile.TarInfo]:
+    """A ``TarInfo`` that refuses an oversized extended header before it is fetched."""
+
+    class Checked(tarfile.TarInfo):
+        # tarfile's own hook for subclasses, called once the block is parsed and before
+        # anything after it is read. ``frombuf`` is not: newer releases bypass it.
+        def _proc_member(self, tar):
+            if self.type in _EXTENDED:
+                budget.metadata(self.size, "one tar header")
+            return super()._proc_member(tar)
+
+    return Checked
+
+
 def walk(
     fileobj,
     limit: Optional[int] = None,
@@ -43,10 +92,13 @@ def walk(
     """
     if start is not None:
         fileobj.seek(start)
-    tf = tarfile.open(fileobj=fileobj, mode="r:")
+    reader = _HeaderReader(fileobj)
+    tf = tarfile.open(fileobj=reader, mode="r:",
+                      tarinfo=_checked_headers(budget_mod.of(fileobj)))
     try:
         count = 0
         while True:
+            reader.next_member()
             try:
                 member = tf.next()
             except tarfile.TarError:
