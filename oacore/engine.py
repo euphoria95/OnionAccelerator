@@ -358,6 +358,7 @@ class Downloader:
         self.pool = rv.LanePool(lanes)
         self._addresses = {endpoint.address for endpoint in endpoint_objs}
         self._outages: dict[str, _Refusals] = {}        # by host
+        self._names: dict[str, threading.Lock] = {}     # by local file being written
 
         self._lock = threading.Lock()
         # Threads are cheap to wait with and dear to multiply: a job asks for as many
@@ -373,15 +374,27 @@ class Downloader:
     # -- public ---------------------------------------------------------------
     def download(self, url: str, out_path: str) -> DownloadResult:
         self._start_monitor()
-        return _Job(self, url, out_path).run()
+        return self._transfer(url, out_path)
 
     def download_many(self, items: Sequence[tuple[str, str]], file_workers: int) -> list[DownloadResult]:
         """Files in parallel over the shared lanes; `file_workers` of them in flight at once."""
         self._start_monitor()
         file_workers = max(1, min(file_workers, len(items)))
         with ThreadPoolExecutor(max_workers=file_workers, thread_name_prefix="oa-file") as ex:
-            futures = [ex.submit(_Job(self, url, out).run) for url, out in items]
+            futures = [ex.submit(self._transfer, url, out) for url, out in items]
             return [f.result() for f in futures]
+
+    def _transfer(self, url: str, out: str) -> DownloadResult:
+        """One file from start to end, alone on its local name.
+
+        Two URLs can map onto one name (the run warns about it), and only one file survives.
+        Side by side they would write into one part file and one journal, and what survived
+        could be a mix of both, vouched for by a custody record. So they take turns.
+        """
+        with self._lock:
+            name = self._names.setdefault(out, threading.Lock())
+        with name:
+            return _Job(self, url, out).run()
 
     def close(self) -> None:
         self._closing.set()

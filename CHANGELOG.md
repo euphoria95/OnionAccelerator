@@ -82,6 +82,10 @@ a version.
 - **A proxy whose daemon is down no longer fails the download.** Its pieces go to the other
   lanes, it is tried again after a growing pause, and only when every proxy has refused
   connections for a minute is the file given up (still resumable).
+- **Two different files with one local name are no longer mixed.** They were written into one
+  part file at once, and what survived could be a blend of both under a custody record whose
+  hash matched it. They now take turns: the last to finish survives, whole, with its own
+  record. `--preserve-path` keeps them all.
 - `--mode tree` and `--mode index` log to stderr. Their log lines used to be mixed into the
   listing, the JSON or the extracted file on stdout.
 - `--hedge`, `--circuits-per-endpoint`, `--timeout`, `--retries`, `--user-agents`,
