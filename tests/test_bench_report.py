@@ -52,6 +52,13 @@ def test_a_changed_shape_never_reproduces():
     assert compare([], [table()])                      # published but not produced
 
 
+def test_a_system_measured_on_one_machine_only_is_not_a_difference():
+    both = [["engine", "1", "1%"], ["aria2c", "2", "1%"]]
+    assert compare([table(both)], [table(both[:1])]) == []
+    assert compare([table(both[:1])], [table(both)]) == []
+    assert compare([table(both[:1])], [table([*both[:1], ["legacy", "2", "1%"]])])
+
+
 def test_an_outcome_count_is_compared_as_a_share_not_as_text():
     """4/5 on one run and 5/5 on another is noise; 2/5 against 5/5 is not."""
     def finished(cell):

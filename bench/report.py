@@ -66,6 +66,15 @@ def _number(cell: str) -> Optional[float]:
     return float(m.group(1)) if m else None
 
 
+# Measured only where it is installed, so a row for it may be on one side alone.
+OPTIONAL_SYSTEMS = ("aria2c",)
+
+
+def _shared_rows(t, other) -> list:
+    names = {r[0] for r in other.rows}
+    return [r for r in t.rows if r[0] in names or not r[0].startswith(OPTIONAL_SYSTEMS)]
+
+
 def compare(fresh: list, published: list, tolerance: float = 0.35) -> list:
     """Problems found comparing a rerun with the docs; an empty list means it reproduces."""
     problems = []
@@ -78,14 +87,15 @@ def compare(fresh: list, published: list, tolerance: float = 0.35) -> list:
         if t.columns != old.columns:
             problems.append(f"{t.title!r}: columns differ ({t.columns} vs {old.columns})")
             continue
-        if [r[0] for r in t.rows] != [r[0] for r in old.rows]:
+        rows, old_rows = _shared_rows(t, old), _shared_rows(old, t)
+        if [r[0] for r in rows] != [r[0] for r in old_rows]:
             problems.append(f"{t.title!r}: rows differ")
             continue
-        for new_row, old_row in zip(t.rows, old.rows):
+        for new_row, old_row in zip(rows, old_rows):
             for col, a, b in zip(t.columns, new_row, old_row):
                 x, y = _number(a), _number(b)
                 if x is None or y is None:
-                    if a != b:
+                    if a != b and not (col.startswith(OPTIONAL_SYSTEMS) and "n/a" in (a, b)):
                         problems.append(f"{t.title!r} / {new_row[0]} / {col}: {a!r} vs {b!r}")
                     continue
                 scale = max(abs(x), abs(y), 1e-9)
