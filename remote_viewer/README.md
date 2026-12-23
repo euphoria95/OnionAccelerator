@@ -419,6 +419,12 @@ What the pool then does, keyed purely on how many bytes were asked for:
 - **1 MiB and over — split.** Divided across lanes, `min(lanes, size // 1 MiB)` ways, and
   reassembled. This is what an xz block or a solid 7z folder rides on.
 
+- **late — race.** A plain or split request that at its present speed will take over three times
+  what its peers needed gets a second copy on an idle lane of another daemon. The
+  first whole answer wins and the slow lane moves to a new circuit. A bad circuit usually
+  trickles rather than dying, so no timeout would catch it. This also needs more than one
+  endpoint.
+
 A failing endpoint is parked and the retry lands elsewhere; one that succeeds again is
 un-parked. If every endpoint is parked the pool hands one back anyway, because a stale
 retry beats giving up.
