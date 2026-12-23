@@ -566,9 +566,16 @@ class IndexHooks:
                                    **{**self.engine_options, **options})
 
     def extract(self, archive_url, member, dest, max_fetch_mib):
-        code = tree_mode(["extract", archive_url, member, "-o", dest,
+        # `extract` does not replace a file unless forced, and forcing it would lift the
+        # limit too. Fetching again (--again) is meant to replace: do that part here.
+        fresh = dest + ".new"
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(fresh)
+        code = tree_mode(["extract", archive_url, member, "-o", fresh,
                           "--max-fetch", str(max_fetch_mib)],
                          self._endpoints([archive_url]), retries=self.args.retries)
+        if code == 0:
+            os.replace(fresh, dest)
         return code == 0
 
 

@@ -40,6 +40,10 @@ a version.
 - **`python -m bench`**: offline benchmarks of the engine against the code it replaced
   (and `aria2c` where installed) over shaped SOCKS5 stubs, and `docs/benchmarks.md`, every
   table of which `python -m bench --check` regenerates and compares.
+- **Limits on what a hostile archive can cost `--mode tree`**: `--max-output`,
+  `--max-metadata`, `--max-entries` and `--max-requests`. `--max-fetch` now covers every
+  format (it did nothing for zip, tar and tar.xz). A few bytes claiming millions of members,
+  a decompression bomb, or a header claiming gigabytes is a clean error, exit code 3.
 - Documentation split into one page per mode under `docs/`; a short README.
 - CI: lint, both test suites on Python 3.11-3.14, a job that installs every dependency at its
   declared floor, and a clean-wheel smoke test.
@@ -59,6 +63,20 @@ a version.
 - `--farm` defaults to the process backend for a non-root user.
 - `rvtree` is bundled in the `onionaccelerator` distribution; `remote_viewer/pyproject.toml`
   still builds it on its own.
+
+- **`tree -- extract` streams to disk** and writes the output file only once the member is
+  complete and its checksum matches. It no longer replaces an existing file without
+  `--force`. 7z members are now checked against their CRC, and truncated 7z and xz data is an
+  error where it used to come out as a short file.
+- Names from an archive are escaped in `tree` and `long` listings and in messages.
+- Sparse members of a tar are extracted with their holes; the raw data used to come out.
+
+### Fixed
+- **A proxy whose daemon is down no longer fails the download.** Its pieces go to the other
+  lanes, it is tried again after a growing pause, and only when every proxy has refused
+  connections for a minute is the file given up (still resumable).
+- **The Docker image starts.** Its user could write neither `logs/` nor the farm's state
+  directory, so the container exited at once.
 
 ### Removed
 - `ProxyPool`, `partial_download_chunk_to_file`, `fallback_sequential_download` and

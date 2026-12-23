@@ -184,13 +184,13 @@ Goal: a hostile server can waste the operator's time but cannot crash a run, exh
 
 Tasks:
 
-- [ ] **Fuzz the archive parsers.** Property tests with Hypothesis for `formats/rar.py`, `sevenzip.py`, `xz.py`, `tarwalk.py`, `zipfmt.py`, `detect.py` and `segment.py`, over a fake transport that serves mutated bytes.
-- [ ] Fuzz invariants: only `ArchiveError` or `TransportError` escapes; no range is requested past the entity size; requests per parse are capped; time and memory are bounded.
-- [ ] **Bound the parse budget.** Add a cap on range requests and bytes per listing, since offsets and counts in headers are attacker-controlled. Exceeding it is a clean error that names the cap.
-- [ ] **Stream `extract` to disk.** `archive.extract` returns `bytes` today. Write to the output file as data is decoded, and add `--max-output` for decompressed size beside the existing `--max-fetch`.
-- [ ] `extract --output` refuses to overwrite an existing file without `--force`.
-- [ ] **Audit the XML path.** `crawler/listing/page.py` parses XML through BeautifulSoup. Confirm entity expansion and external entities are off for WebDAV, S3 and sitemap bodies, and add a test with an entity-expansion payload.
-- [ ] **Cap page bodies** before parsing in crawl, if not already capped, with a test.
+- [x] **Fuzz the archive parsers.** Seeded mutation tests (no new dependency) for `formats/rar.py`, `sevenzip.py`, `xz.py`, `tarwalk.py`, `zipfmt.py`, `detect.py` and `segment.py`, over a fake transport that serves mutated bytes.
+- [x] Fuzz invariants: only `ArchiveError` or `TransportError` escapes; no range is requested past the entity size; requests per parse are capped; time and memory are bounded.
+- [x] **Bound the parse budget.** Add a cap on range requests and bytes per listing, since offsets and counts in headers are attacker-controlled. Exceeding it is a clean error that names the cap.
+- [x] **Stream `extract` to disk.** `archive.extract` returned `bytes`. Write to the output file as data is decoded, and add `--max-output` for decompressed size beside the existing `--max-fetch`.
+- [x] `extract --output` refuses to overwrite an existing file without `--force`.
+- [x] **Audit the XML path.** `crawler/listing/page.py` parses XML through BeautifulSoup. Confirm entity expansion and external entities are off for WebDAV, S3 and sitemap bodies, and add a test with an entity-expansion payload.
+- [x] **Cap page bodies** before parsing in crawl (`--max-page-bytes`).
 - [ ] **Cross-check under `--external`.** An external SOCKS proxy sees and can alter plain-HTTP onion traffic. Re-fetch a random sample of pieces through a second proxy and compare hashes; a mismatch fails the file and parks both proxies.
 - [ ] **One User-Agent policy.** A single module owns the choice for all modes. Decide between a pinned Tor Browser string, as rvtree's `DEFAULT_UA` uses, and the weighted `UserAgents.tsv`.
 - [ ] **Leak guard.** A test or pre-commit check fails if a tracked file contains a v3 onion address outside an allowlist of synthetic ones.

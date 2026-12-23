@@ -14,6 +14,7 @@ import tarfile
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Iterator, Optional
 
+from .. import budget as budget_mod
 from ..model import DIR, FILE, HARDLINK, OTHER, SYMLINK, Entry
 
 if TYPE_CHECKING:  # imported lazily at run time, inside walk()
@@ -84,7 +85,8 @@ def walk_segment(
     from .rar import Cursor
 
     cursor = Cursor(start)
-    entries = list(walk(fileobj, start=start, stop=stop, cursor=cursor))
+    entries = budget_mod.gather(
+        fileobj, walk(fileobj, start=start, stop=stop, cursor=cursor))
     return entries, cursor.offset
 
 
@@ -114,7 +116,8 @@ def _independent(fileobj):
         from ..transport.httpfile import HttpRangeFile
 
         return HttpRangeFile(
-            transport, url, size=fileobj.size, headers=getattr(fileobj, "headers", None)
+            transport, url, size=fileobj.size, headers=getattr(fileobj, "headers", None),
+            budget=budget_mod.of(fileobj),
         )
     if isinstance(fileobj, io.BytesIO):
         clone = io.BytesIO(fileobj.getvalue())
@@ -206,8 +209,35 @@ def to_entry(member: tarfile.TarInfo) -> Entry:
         mode=member.mode,
         kind=kind,
         linkname=member.linkname or "",
-        locator={"offset": member.offset_data, "size": member.size},
+        locator={"offset": member.offset_data, "size": member.size, "sparse": member.sparse},
     )
+
+
+def iter_member(stream, entry: Entry) -> Iterator[bytes]:
+    """One member's bytes, with the holes of a sparse one filled in."""
+    loc = entry.locator or {}
+    offset, size = loc["offset"], loc["size"]
+    step = 1024 * 1024 if not hasattr(stream, "pread") else budget_mod.PIECE
+    if not loc.get("sparse"):
+        yield from budget_mod.pieces(stream, offset, size, step)
+        return
+    at = 0
+    for start, length in loc["sparse"]:
+        if not length:
+            continue                        # how GNU tar pads the map, and marks the end
+        if start < at or start + length > size:
+            raise tarfile.ReadError("a sparse member's map does not add up")
+        yield from _zeros(start - at)
+        yield from budget_mod.pieces(stream, offset, length, step)
+        offset += length
+        at = start + length
+    yield from _zeros(size - at)
+
+
+def _zeros(n: int) -> Iterator[bytes]:
+    while n > 0:
+        yield bytes(min(n, 1024 * 1024))
+        n -= 1024 * 1024
 
 
 def scan_headers(plain: bytes, base: int = 0) -> list[tuple[int, str, int, str]]:

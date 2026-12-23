@@ -31,6 +31,7 @@ import os
 import tempfile
 from typing import Callable, Optional
 
+from ..budget import Budget
 from ..util import human_bytes
 from .tor import Transport
 
@@ -59,6 +60,7 @@ class SpooledFile(io.RawIOBase):
         transport: Transport,
         path: str,
         keep: bool,
+        budget: Optional[Budget] = None,
     ):
         super().__init__()
         self._fh = fh
@@ -68,6 +70,7 @@ class SpooledFile(io.RawIOBase):
         self.transport = transport
         self.path = path
         self.keep = keep
+        self.budget = budget or Budget()
 
     # -- io.RawIOBase contract -------------------------------------------------
     def readable(self) -> bool:
@@ -86,7 +89,10 @@ class SpooledFile(io.RawIOBase):
         return self._fh.seek(offset, whence)
 
     def read(self, n: int = -1) -> bytes:
-        return self._fh.read(None if n is None or n < 0 else n)
+        left = max(0, self.size - self._fh.tell())
+        n = left if n is None or n < 0 else min(n, left)
+        self.budget.metadata(n, "one header")
+        return self._fh.read(n)
 
     def readinto(self, b) -> int:  # type: ignore[override]
         return self._fh.readinto(b)
@@ -106,7 +112,7 @@ class SpooledFile(io.RawIOBase):
 
     # -- convenience, matching HttpRangeFile ------------------------------------
     def pread(self, offset: int, length: int) -> bytes:
-        if length <= 0:
+        if length <= 0 or offset < 0:
             return b""
         here = self._fh.tell()
         try:

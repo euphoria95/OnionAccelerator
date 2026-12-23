@@ -318,6 +318,10 @@ SECTIONS = {
             "rvtree writes its own full debug log to logs/rvtree_<job_id>.log every run, "
             "and its exit code is passed straight through -- so 3, 4 and 130 come from "
             "rvtree and are documented in its help, not in the table below.",
+            "An archive can lie about its own sizes, so rvtree stops at --max-output (1 GiB "
+            "per extracted member), --max-metadata, --max-entries, --max-requests and "
+            "--max-fetch (64 MiB per extraction), and names the flag that raises the one it "
+            "reached. 'extract -o' keeps an existing file unless --force. All go after '--'.",
         ],
     },
     "crawl": {

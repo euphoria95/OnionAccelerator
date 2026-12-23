@@ -7,10 +7,13 @@ the bytes they actually need.
 
 from __future__ import annotations
 
+import errno
 import io
 import logging
+import os
 from typing import Optional
 
+from ..budget import Budget
 from ..util import human_bytes
 from .tor import Transport
 
@@ -44,6 +47,7 @@ class HttpRangeFile(io.RawIOBase):
         size: Optional[int] = None,
         headers: Optional[dict[str, str]] = None,
         readahead: int = INITIAL_READAHEAD,
+        budget: Optional[Budget] = None,
     ):
         super().__init__()
         self.transport = transport
@@ -52,6 +56,7 @@ class HttpRangeFile(io.RawIOBase):
             size, headers = transport.head_like(url)
         self.size = size
         self.headers = headers or {}
+        self.budget = budget or Budget()
         self._pos = 0
         self._buf = b""
         self._buf_start = 0
@@ -85,7 +90,11 @@ class HttpRangeFile(io.RawIOBase):
             new = self.size + offset
         else:
             raise ValueError(f"invalid whence {whence!r}")
-        self._pos = max(0, new)
+        if new < 0:
+            # What a real file does. Clamping to zero instead would send a parser that had
+            # been fed a negative size back to the start of the archive, to go round again.
+            raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+        self._pos = new
         return self._pos
 
     def read(self, n: int = -1) -> bytes:
@@ -97,6 +106,9 @@ class HttpRangeFile(io.RawIOBase):
         if n == 0:
             return b""
 
+        # The stdlib parsers read a header by asking for the length it declares. Member data
+        # is read in pieces far smaller than this.
+        self.budget.metadata(n, "one header")
         if not self._covers(self._pos, n):
             self._fill(self._pos, n)
 
@@ -150,6 +162,7 @@ class HttpRangeFile(io.RawIOBase):
 
         span = max(n, self._readahead)
         end = min(pos + span, self.size) - 1
+        self.budget.request(end - pos + 1)
         self._buf = self.transport.get_range(self.url, pos, end)
         self._buf_start = pos
 
@@ -159,6 +172,9 @@ class HttpRangeFile(io.RawIOBase):
         if length <= 0:
             return b""
         end = min(offset + length, self.size) - 1
+        if offset < 0 or end < offset:
+            return b""
+        self.budget.request(end - offset + 1)
         return self.transport.get_range(self.url, offset, end)
 
     def read_tail(self, length: int) -> bytes:

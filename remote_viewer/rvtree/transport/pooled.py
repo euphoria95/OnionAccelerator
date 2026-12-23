@@ -504,7 +504,7 @@ class PooledTransport:
                 self.seconds_transferring += time.monotonic() - self._busy_since
 
     # -- one HTTP request ------------------------------------------------------
-    def _drain(self, response: requests.Response, abort: threading.Event) -> bytes:
+    def _drain(self, response: requests.Response, abort: threading.Event, want: int) -> bytes:
         """Read a body in chunks, publishing what has arrived and watching for an abort.
 
         The chunking is what keeps a progress bar moving through a multi-megabyte block;
@@ -520,6 +520,10 @@ class PooledTransport:
                 chunks.append(chunk)
                 received += len(chunk)
                 self._inflight(len(chunk))
+                if received > want:
+                    # A body with no end, or a compressed one that inflates. Either would
+                    # otherwise be collected here until memory ran out.
+                    raise TransportError(f"the server sent more than the {want} bytes asked for")
             return b"".join(chunks)
         finally:
             self._inflight(-received)
@@ -566,7 +570,7 @@ class PooledTransport:
                 if r.status_code != 206:
                     raise TransportError(f"HTTP {r.status_code} for range {start}-{end}")
                 _validate_content_range(r.headers.get("Content-Range"), start, end)
-                body = self._drain(r, abort)
+                body = self._drain(r, abort, want)
             finally:
                 r.close()
         finally:
