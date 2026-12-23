@@ -99,6 +99,11 @@ certificate was checked — see [Knowing what it is](#knowing-what-it-is) and [T
 | `--force` | Proceed on a single-block `.xz` despite the projected time |
 | `--limit N` | Stop after N entries |
 | `--max-fetch MiB` | Refuse an extraction that would download more than this (extract only, default 64) |
+| `-o FILE` | Write the member here (extract only). Appears only once whole and checked; an existing file is kept unless `--force` |
+| `--max-output MiB` | Refuse a member, or a single xz block, that unpacks to more than this (default 1024) |
+| `--max-metadata MiB` | Refuse any one header, index or directory larger than this (default 256) |
+| `--max-entries N` | Stop at an archive with more members than this (default 2,000,000) |
+| `--max-requests N` | Stop after this many range requests (default 250,000) |
 | `--verify-tls` | Verify TLS certificates — off by default, see [TLS](#tls) |
 | `--ca-bundle PATH` | Verify against a private CA instead of the system store (implies `--verify-tls`) |
 | `--archive-type T` | Force the parser instead of detecting it — see [Knowing what it is](#knowing-what-it-is) |
@@ -177,7 +182,7 @@ rvtree list https://example.onion/backup.tar.xz --log-file rv.log
 | 0 | success |
 | 1 | the archive or the transfer failed — unreachable, unreadable, unparseable |
 | 2 | bad arguments, or a proxy setting that would leak the target hostname |
-| 3 | refused pending your decision — a single-block `.xz`, a server that serves no ranges, or an extraction over `--max-fetch`. Re-run with `--force`, `--spool`, or a higher `--max-fetch` |
+| 3 | refused pending your decision — a limit reached (see [Hostile archives](#hostile-archives)), an output file that already exists, a single-block `.xz`, a server that serves no ranges, or an extraction over `--max-fetch`. Re-run with `--force`, `--spool`, or a higher `--max-fetch` |
 | 4 | encrypted headers: the file list itself needs the password |
 | 130 | interrupted (Ctrl-C) |
 
@@ -363,6 +368,28 @@ extracting it refuses. rvtree will not guess the sibling URLs — the naming sch
 ambiguous (`.part2.rar` against `.r00`), and probing invented URLs over Tor is both slow
 and a distinctive thing to be seen doing.
 
+## Hostile archives
+
+Every size, count and offset in an archive was written by whoever made it, and here that is
+the other side. rvtree treats them as claims:
+
+- a count must fit in the bytes that are there to back it, and a header, index or directory
+  is refused by its declared size *before* it is fetched (`--max-metadata`);
+- a decompressor is stopped at the size the archive declares, so a few hundred bytes cannot
+  turn into gigabytes, and data that ends early is an error and not a short file;
+- a member is written out as it is decoded, never held whole, up to `--max-output`. The file
+  appears under its name only when it is complete and its checksum, where the format has
+  one, is right. `.tar` has none, and neither does an xz block that uses CRC64 (the `xz`
+  default): that one is checked for length only;
+- `--max-fetch` covers every format. For a `.tar.xz` the cost is not known in advance, so it
+  is counted while walking and the walk stops when it is reached;
+- names are escaped in `tree` and `long` output and in messages (`\x1b`), so an archive
+  cannot redraw your terminal. `json` and `ndjson` carry the exact name, escaped as JSON;
+- the external RAR program is never shown a link that has data or a path that leaves its
+  directory, and it runs with a time limit and a limit on what it may write.
+
+Reaching a limit exits 3 and names the flag that raises it.
+
 ## Endpoints
 
 `--proxy` puts every circuit on one Tor daemon, and that is the ceiling. One daemon is one
@@ -458,6 +485,8 @@ understanding that reads it would otherwise only confirm its own mistakes. Tests
 rvtree/
   archive.py            format dispatch, listing, extraction, single-block guard
   cli.py                list | extract | probe | help
+  budget.py             limits on what an archive may cost
+  errors.py             ArchiveError and its two special cases
   progress.py           stage display and progress bar, sampled rather than pushed
   transport/
     tor.py              circuit pool, SOCKS5h isolation, response validation
@@ -472,7 +501,8 @@ rvtree/
     tarwalk.py          stdlib tarfile driver + speculative header scan
     sevenzip.py         7z header parser
     rar.py              RAR4 + RAR5 header walk, unrar-assisted extraction
-    zipfmt.py           stdlib zipfile wrapper
+    zipfmt.py           stdlib zipfile for the index, own decoding for members
+    bounded.py          decompression held to a declared size
 ```
 
 `sevenzip.py` and `rar.py` are the two hand-rolled parsers; nothing in the stdlib reads
