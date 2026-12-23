@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
+import os
 import shutil
 import sys
 import textwrap
@@ -13,8 +15,14 @@ from urllib.parse import urlsplit
 
 from . import __version__, archive, progress, render
 from .formats import detect as detect_mod
-from .formats import rar, sevenzip
-from .formats.xz import XzError
+from .budget import (
+    DEFAULT_MAX_ENTRIES,
+    DEFAULT_MAX_METADATA,
+    DEFAULT_MAX_OUTPUT,
+    DEFAULT_MAX_REQUESTS,
+    MIB,
+    Budget,
+)
 from .model import Entry
 from .transport import (
     DEFAULT_PROXY,
@@ -24,6 +32,7 @@ from .transport import (
     load_user_agents,
     probe,
 )
+from .transport.spoolfile import SpoolError
 from .util import human_bytes
 
 # Event kinds published to an embedder's sink. Plain strings, and deliberately not an
@@ -54,7 +63,8 @@ EXIT_CODES = (
     (2, "bad arguments, or a proxy setting that would leak the target hostname"),
     (
         3,
-        "refused pending your decision — a single-block .xz, a server with no\n"
+        "refused pending your decision — a limit reached, an output file that\n"
+        "       exists, a single-block .xz, a server with no\n"
         "       ranges, or an extraction over --max-fetch. Re-run with --force,\n"
         "       --spool, or a higher --max-fetch",
     ),
@@ -126,6 +136,13 @@ class _Formatter(argparse.RawDescriptionHelpFormatter):
             return super()._format_action_invocation(action)
         args = self._format_args(action, self._get_default_metavar_for_optional(action))
         return ", ".join(action.option_strings) + " " + args
+
+
+def _positive(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
 
 
 def _common_parser() -> argparse.ArgumentParser:
@@ -236,6 +253,30 @@ def _common_parser() -> argparse.ArgumentParser:
         + " | ".join(("auto",) + detect_mod.SUPPORTED)
         + " (default: auto, which reads the magic bytes, then Content-Disposition, "
         "Content-Type and the URL). Unrelated to -f/--format, which is the output shape.",
+    )
+
+    lim = common.add_argument_group(
+        "limits",
+        "Every size and count in an archive was written by whoever made it. These bound "
+        "what believing one can cost; reaching a limit exits 3 and names the flag.",
+    )
+    lim.add_argument(
+        "--max-requests", metavar="N", type=_positive, default=DEFAULT_MAX_REQUESTS,
+        help=f"Range requests in one run (default: {DEFAULT_MAX_REQUESTS})",
+    )
+    lim.add_argument(
+        "--max-metadata", metavar="MiB", type=_positive, default=DEFAULT_MAX_METADATA // MIB,
+        help="Size of any single header, index or directory "
+        f"(default: {DEFAULT_MAX_METADATA // MIB} MiB)",
+    )
+    lim.add_argument(
+        "--max-entries", metavar="N", type=_positive, default=DEFAULT_MAX_ENTRIES,
+        help=f"Members in one archive (default: {DEFAULT_MAX_ENTRIES})",
+    )
+    lim.add_argument(
+        "--max-output", metavar="MiB", type=_positive, default=DEFAULT_MAX_OUTPUT // MIB,
+        help="Decompressed size of an extracted member, and of any one xz block "
+        f"(default: {DEFAULT_MAX_OUTPUT // MIB} MiB)",
     )
 
     slow = common.add_argument_group("rangeless servers")
@@ -360,7 +401,7 @@ def build_parser() -> argparse.ArgumentParser:
     ext.add_argument(
         "--force",
         action="store_true",
-        help="Proceed even when a solid 7z folder makes this expensive",
+        help="Download more than --max-fetch, and replace the output file if it exists",
     )
     ext.add_argument(
         "--max-fetch",
@@ -445,7 +486,8 @@ class _LogFormat(logging.Formatter):
         self.debug = debug
 
     def format(self, record: logging.LogRecord) -> str:
-        message = record.getMessage()
+        # Messages quote archive members and server headers; see render.safe.
+        message = "\n".join(map(render.safe, record.getMessage().split("\n")))
         if self.debug:
             head = f"{record.relativeCreated / 1000:7.3f}s {_short(record.name):<16} "
             if record.threadName and record.threadName != "MainThread":
@@ -619,19 +661,14 @@ def main(argv: Optional[list[str]] = None, transport=None, sink=None) -> int:
             if args.command == "probe":
                 return _cmd_probe(args, transport)
             return 2
-    except (archive.SingleBlockWarning, archive.RangelessWarning) as exc:
+    except (archive.SingleBlockWarning, archive.RangelessWarning,
+            archive.BudgetExceeded) as exc:
         log.error("%s", exc, exc_info=args.debug)
         return 3
-    except (sevenzip.EncryptedHeader, rar.EncryptedArchive) as exc:
+    except archive.PasswordRequired as exc:
         log.error("%s", exc, exc_info=args.debug)
         return 4
-    except (
-        archive.ArchiveError,
-        TransportError,
-        XzError,
-        sevenzip.SevenZipError,
-        rar.RarError,
-    ) as exc:
+    except (archive.ArchiveError, TransportError, SpoolError) as exc:
         log.error("%s", exc, exc_info=args.debug)
         return 1
     except archive.PARSER_ERRORS as exc:
@@ -656,6 +693,12 @@ def _open(args, transport: Transport) -> archive.Archive:
         fmt=fmt,
         spool_to=args.spool,
         allow_spool=bool(args.spool or args.spool_temp),
+        budget=Budget(
+            max_requests=args.max_requests,
+            max_metadata=args.max_metadata * MIB,
+            max_entries=args.max_entries,
+            max_output=args.max_output * MIB,
+        ),
     )
 
 
@@ -792,12 +835,52 @@ def _cmd_list(args, transport: Transport, reporter: progress.Reporter,
     return 0
 
 
+def _copy(blocks: Iterable[bytes], out) -> int:
+    size = 0
+    for block in blocks:
+        out.write(block)
+        size += len(block)
+    return size
+
+
+class _Output:
+    """Where ``-o`` points. The name appears only once the member is whole and checked."""
+
+    def __init__(self, path: str):
+        self.path = path
+        # A device or a pipe has no "already there" and cannot be renamed over.
+        self.special = path.startswith("/dev/") or (
+            os.path.exists(path) and not os.path.isfile(path))
+        self.exists = os.path.lexists(path) and not self.special
+
+    def write(self, blocks: Iterable[bytes]) -> int:
+        if self.special:
+            with open(self.path, "wb") as fh:
+                return _copy(blocks, fh)
+        partial = f"{self.path}.{os.getpid()}.partial"
+        try:
+            with open(partial, "xb") as fh:
+                size = _copy(blocks, fh)
+            os.replace(partial, self.path)
+            return size
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(partial)
+            raise
+
+
 def _cmd_extract(args, transport: Transport, reporter: progress.Reporter) -> int:
+    target = None
+    if args.output:
+        target = _Output(args.output)
+        if target.exists and not args.force:
+            log.error("%s already exists. Re-run with --force to replace it.", args.output)
+            return 3
     arc = _open(args, transport)
 
     reporter.stage("locate", args.path)
     cost = archive.extraction_cost(arc, args.path)
-    if cost > args.max_fetch * 1024 * 1024 and not args.force:
+    if cost > args.max_fetch * MIB and not args.force:
         log.error(
             "extracting %r requires downloading %s, over the %d MiB limit. "
             "Re-run with --force or raise --max-fetch.",
@@ -817,30 +900,39 @@ def _cmd_extract(args, transport: Transport, reporter: progress.Reporter) -> int
         reporter.track_bytes(
             lambda: transport.bytes_fetched + transport.bytes_inflight - baseline, cost
         )
-    data = archive.extract(arc, args.path, circuits=args.circuits)
+    if not args.force:
+        # The price of a member of a .tar.xz is only found out by walking to it. The others
+        # were gated above, and what is left to them is a header or two.
+        limit = args.max_fetch * MIB
+        arc.source.budget.limit_fetch(limit if not cost else limit + MIB)
+    blocks = archive.iter_member(arc, args.path, circuits=args.circuits)
+    if target is None:
+        size = _copy(blocks, sys.stdout.buffer)
+    else:
+        try:
+            size = target.write(blocks)
+        except OSError as exc:
+            log.error("could not write %s: %s", args.output, exc, exc_info=args.debug)
+            return 1
     reporter.close()
 
-    if cost and not args.quiet and len(data) and cost > 2 * len(data):
+    if cost and not args.quiet and size and cost > 2 * size:
         # Solid compression means the whole group comes down together; worth saying out
         # loud, because it is why a small file can take a long time. The comparison above
         # is what distinguishes a solid member from a merely large one.
         where = "a solid 7z folder" if arc.fmt == detect_mod.SEVENZIP else "a solid block"
         print(
             f"note: {args.path!r} is in {where}, so extracting "
-            f"{human_bytes(len(data))} required {human_bytes(cost)} of downloading",
+            f"{human_bytes(size)} required {human_bytes(cost)} of downloading",
             file=sys.stderr,
         )
-    if args.output:
-        with open(args.output, "wb") as fh:
-            fh.write(data)
+    if target is not None:
         if not args.quiet:
             print(
-                f"wrote {human_bytes(len(data))} to {args.output} "
+                f"wrote {human_bytes(size)} to {args.output} "
                 f"(fetched {human_bytes(transport.bytes_fetched)})",
                 file=sys.stderr,
             )
-    else:
-        sys.stdout.buffer.write(data)
     return 0
 
 
@@ -856,10 +948,10 @@ def _cmd_probe(args, transport: Transport) -> int:
     print(f"accept-ranges  {ranges}")
     if args.multirange:
         print(f"multi-range    {'yes' if caps.multirange else 'no (single ranges only)'}")
-    print(f"server         {caps.server or '-'}")
-    print(f"content-type   {caps.content_type or '-'}")
-    print(f"etag           {caps.etag or '-'}")
-    print(f"last-modified  {caps.last_modified or '-'}")
+    print(f"server         {render.safe(caps.server or '-')}")
+    print(f"content-type   {render.safe(caps.content_type or '-')}")
+    print(f"etag           {render.safe(caps.etag or '-')}")
+    print(f"last-modified  {render.safe(caps.last_modified or '-')}")
     if urlsplit(caps.url).scheme == "https":
         state = "verified" if transport.verify else "not verified (default; --verify-tls to enforce)"
         print(f"tls            {state}")
@@ -875,7 +967,7 @@ def _cmd_probe(args, transport: Transport) -> int:
             _print_xz_shape(arc)
             _print_rar_shape(arc)
         except Exception as exc:  # noqa: BLE001 - probe should never hard-fail
-            print(f"format         could not determine ({exc})")
+            print(f"format         could not determine ({render.safe(str(exc))})")
     print(f"fetched        {human_bytes(transport.bytes_fetched)} in {transport.requests_made} requests")
     return 0
 

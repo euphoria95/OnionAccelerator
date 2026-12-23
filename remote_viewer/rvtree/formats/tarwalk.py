@@ -14,6 +14,7 @@ import tarfile
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Iterator, Optional
 
+from .. import budget as budget_mod
 from ..model import DIR, FILE, HARDLINK, OTHER, SYMLINK, Entry
 
 if TYPE_CHECKING:  # imported lazily at run time, inside walk()
@@ -23,6 +24,55 @@ log = logging.getLogger(__name__)
 
 BLOCK = 512
 USTAR_MAGICS = (b"ustar\x00", b"ustar ")
+
+
+class _HeaderReader:
+    """The file ``tarfile`` reads through, holding each member's headers to the limit.
+
+    A member can be preceded by an extended header of any declared size, and by a sparse
+    map of any length. Some Python releases read those in one piece and some a mebibyte at
+    a time, so it is the total since the last member that counts and not any single read.
+    Member data does not pass through here: ``tarfile`` seeks over it.
+    """
+
+    def __init__(self, fp):
+        self._fp = fp
+        self._budget = budget_mod.of(fp)
+        self._total = 0
+
+    def next_member(self) -> None:
+        self._total = 0
+
+    def read(self, n: int = -1) -> bytes:
+        self._budget.metadata(self._total + max(n, 0), "one tar header")
+        data = self._fp.read(n)
+        self._total += len(data)
+        return data
+
+    def seek(self, *args) -> int:
+        return self._fp.seek(*args)
+
+    def tell(self) -> int:
+        return self._fp.tell()
+
+
+# Headers that only describe the member after them, and are read whole.
+_EXTENDED = (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE,
+             tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK)
+
+
+def _checked_headers(budget: budget_mod.Budget) -> type[tarfile.TarInfo]:
+    """A ``TarInfo`` that refuses an oversized extended header before it is fetched."""
+
+    class Checked(tarfile.TarInfo):
+        # tarfile's own hook for subclasses, called once the block is parsed and before
+        # anything after it is read. ``frombuf`` is not: newer releases bypass it.
+        def _proc_member(self, tar):
+            if self.type in _EXTENDED:
+                budget.metadata(self.size, "one tar header")
+            return super()._proc_member(tar)
+
+    return Checked
 
 
 def walk(
@@ -42,10 +92,13 @@ def walk(
     """
     if start is not None:
         fileobj.seek(start)
-    tf = tarfile.open(fileobj=fileobj, mode="r:")
+    reader = _HeaderReader(fileobj)
+    tf = tarfile.open(fileobj=reader, mode="r:",
+                      tarinfo=_checked_headers(budget_mod.of(fileobj)))
     try:
         count = 0
         while True:
+            reader.next_member()
             try:
                 member = tf.next()
             except tarfile.TarError:
@@ -84,7 +137,8 @@ def walk_segment(
     from .rar import Cursor
 
     cursor = Cursor(start)
-    entries = list(walk(fileobj, start=start, stop=stop, cursor=cursor))
+    entries = budget_mod.gather(
+        fileobj, walk(fileobj, start=start, stop=stop, cursor=cursor))
     return entries, cursor.offset
 
 
@@ -114,7 +168,8 @@ def _independent(fileobj):
         from ..transport.httpfile import HttpRangeFile
 
         return HttpRangeFile(
-            transport, url, size=fileobj.size, headers=getattr(fileobj, "headers", None)
+            transport, url, size=fileobj.size, headers=getattr(fileobj, "headers", None),
+            budget=budget_mod.of(fileobj),
         )
     if isinstance(fileobj, io.BytesIO):
         clone = io.BytesIO(fileobj.getvalue())
@@ -206,8 +261,35 @@ def to_entry(member: tarfile.TarInfo) -> Entry:
         mode=member.mode,
         kind=kind,
         linkname=member.linkname or "",
-        locator={"offset": member.offset_data, "size": member.size},
+        locator={"offset": member.offset_data, "size": member.size, "sparse": member.sparse},
     )
+
+
+def iter_member(stream, entry: Entry) -> Iterator[bytes]:
+    """One member's bytes, with the holes of a sparse one filled in."""
+    loc = entry.locator or {}
+    offset, size = loc["offset"], loc["size"]
+    step = 1024 * 1024 if not hasattr(stream, "pread") else budget_mod.PIECE
+    if not loc.get("sparse"):
+        yield from budget_mod.pieces(stream, offset, size, step)
+        return
+    at = 0
+    for start, length in loc["sparse"]:
+        if not length:
+            continue                        # how GNU tar pads the map, and marks the end
+        if start < at or start + length > size:
+            raise tarfile.ReadError("a sparse member's map does not add up")
+        yield from _zeros(start - at)
+        yield from budget_mod.pieces(stream, offset, length, step)
+        offset += length
+        at = start + length
+    yield from _zeros(size - at)
+
+
+def _zeros(n: int) -> Iterator[bytes]:
+    while n > 0:
+        yield bytes(min(n, 1024 * 1024))
+        n -= 1024 * 1024
 
 
 def scan_headers(plain: bytes, base: int = 0) -> list[tuple[int, str, int, str]]:

@@ -55,7 +55,7 @@ def faked(monkeypatch, tmp_path):
     monkeypatch.setattr(oa, "multi_download_mode", fake_modes("multi"))
     monkeypatch.setattr(oa, "partial_download_mode", fake_modes("partial"))
     # setup_logging() adds file handlers per call; keep them out of the test session.
-    monkeypatch.setattr(oa, "setup_logging", lambda: None)
+    monkeypatch.setattr(oa, "setup_logging", lambda console=None: None)
     return types.SimpleNamespace(seen=seen, modes=fake_modes)
 
 

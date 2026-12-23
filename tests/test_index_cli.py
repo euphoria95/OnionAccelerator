@@ -170,7 +170,7 @@ def test_fetch_requires_a_threshold(db):
 @pytest.fixture
 def quiet(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(oa, "setup_logging", lambda: None)
+    monkeypatch.setattr(oa, "setup_logging", lambda console=None: None)
     monkeypatch.setattr(oa, "resolve_proxies", lambda *a, **k: pytest.fail("resolved proxies"))
 
 

@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import ast
 import os
+import subprocess
+import sys
 
 import pytest
 
@@ -502,3 +504,56 @@ def test_tree_mode_without_a_stream_passes_rvtree_no_sink(monkeypatch):
     assert oa.tree_mode(["list", "http://a.onion/x.rar"], ["127.0.0.1:9050"],
                         sink=oa.NO_STREAM) == 0
     assert seen["sink"] is None
+
+
+def built_transport(monkeypatch, *extra):
+    """The keyword arguments tree_mode builds its transport with, for these rvtree options."""
+    seen = {}
+
+    class FakeCli:
+        @staticmethod
+        def main(argv, transport=None, sink=None):
+            return 0
+
+    class FakeTransport:
+        lanes, bytes_fetched, requests_made = 1, 0, 0
+
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(oa, "_import_rvtree", lambda: (FakeCli, FakeTransport))
+    assert oa.tree_mode(["list", "http://a.onion/x.rar", *extra], ["127.0.0.1:9050"]) == 0
+    return seen
+
+
+def test_tree_mode_honours_the_connection_flags_given_to_rvtree(monkeypatch):
+    plain = built_transport(monkeypatch)
+    assert (plain["hedge"], plain["circuits_per_endpoint"], plain["verify"]) == (3, 1, False)
+    asked = built_transport(monkeypatch, "--hedge", "1", "--circuits-per-endpoint=2",
+                            "--timeout", "9", "--retries", "5", "--verify-tls")
+    assert asked["hedge"] == 1 and asked["circuits_per_endpoint"] == 2
+    assert asked["timeout"][1] == 9 and asked["retries"] == 5 and asked["verify"] is True
+    assert built_transport(monkeypatch, "--ca-bundle", "ca.pem")["verify"] == "ca.pem"
+
+
+def test_tree_mode_says_when_a_flag_cannot_apply(monkeypatch, caplog):
+    monkeypatch.setattr(oa.logger, "propagate", True)
+    built_transport(monkeypatch, "--endpoints", "127.0.0.1:1")
+    assert "--endpoints has no effect" in caplog.text
+
+
+@pytest.mark.parametrize("argv", [
+    ["--mode", "tree", "--", "help", "list"],
+    ["--mode", "index", "--index", "x.sqlite", "runs"],
+])
+def test_stdout_of_a_mode_that_prints_its_result_has_no_log_lines(tmp_path, argv):
+    """`-- list -f ndjson > out` and `--format json | jq` have to be valid as they are."""
+    script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "OnionAccelerator.py")
+    run = subprocess.run([sys.executable, script, *argv], cwd=tmp_path, capture_output=True,
+                         text=True, timeout=60)
+    assert "[INFO]" not in run.stdout and "[ERROR]" not in run.stdout
+    assert "Starting OnionAccelerator" in run.stderr

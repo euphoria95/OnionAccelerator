@@ -165,8 +165,11 @@ def read_challenge_body(response) -> str:
         size += len(chunk)
         if size >= MAX_BODY:
             break
-    encoding = response.encoding or "utf-8"
-    return b"".join(chunks).decode(encoding, "replace")
+    body = b"".join(chunks)
+    try:
+        return body.decode(response.encoding or "utf-8", "replace")
+    except LookupError:             # the server chose the charset's name; it may not exist
+        return body.decode("utf-8", "replace")
 
 
 def pass_gate(session, response, url: str, timeout, verify) -> Optional[str]:

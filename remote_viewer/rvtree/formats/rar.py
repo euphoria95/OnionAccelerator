@@ -25,15 +25,18 @@ import dataclasses
 import logging
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import tempfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from typing import Iterator, Optional
+from typing import Iterable, Iterator, Optional
 
 from . import segment
+from .. import budget as budget_mod
 from .. import progress
+from ..errors import ArchiveError, PasswordRequired
 from ..model import DIR, FILE, HARDLINK, OTHER, SYMLINK, Entry
 from ..util import human_bytes
 
@@ -54,6 +57,10 @@ MAX_NAME = 64 * 1024
 MAX_BLOCKS = 5_000_000   # a header chain longer than this is corruption, not an archive
 MAX_INLINE_LINK = 4096   # a RAR4 link target is member data; read it only when tiny
 
+# How long an external decompressor may run: a base, plus time to work at a slow pace.
+HELPER_SECONDS = 120
+HELPER_RATE = 1024 * 1024
+
 # RAR4 block types.
 BLOCK_MAIN_V4 = 0x73
 BLOCK_FILE_V4 = 0x74
@@ -72,11 +79,11 @@ BLOCK_END_V5 = 5
 _HELPERS = (("unrar", "x", "-inul", "-p-", "-y"), ("7z", "x", "-bso0", "-bsp0", "-bse0", "-y"))
 
 
-class RarError(RuntimeError):
+class RarError(ArchiveError):
     pass
 
 
-class EncryptedArchive(RarError):
+class EncryptedArchive(RarError, PasswordRequired):
     """Headers or member data need a password we do not have."""
 
 
@@ -115,10 +122,7 @@ class RarInfo:
 
 
 def _pread(fp, offset: int, length: int) -> bytes:
-    if hasattr(fp, "pread"):
-        return fp.pread(offset, length)
-    fp.seek(offset)
-    return fp.read(length)
+    return budget_mod.pread(fp, offset, length, "a RAR header")
 
 
 class _Window:
@@ -350,7 +354,7 @@ def _dos_to_unix(value: int) -> Optional[float]:
 
 def _entry4(win: _Window, blk: _BlockV4, links: bool) -> Optional[Entry]:
     body = blk.body
-    if blk.head_size < 32:
+    if blk.head_size < (40 if blk.flags & 0x0100 else 32):
         raise RarError(f"RAR4 file header at {blk.offset} is too short to hold its fields")
 
     pack, unp, host_os, crc, ftime, _ver, method, name_size, attr = struct.unpack_from(
@@ -488,6 +492,12 @@ def _read_extra5(extra: bytes) -> tuple[int, str, bool]:
     return redir_kind, target, encrypted
 
 
+def _uint32(body: bytes, pos: int) -> int:
+    if pos + 4 > len(body):
+        raise RarError("a RAR5 file header is too short to hold its fields")
+    return struct.unpack_from("<I", body, pos)[0]
+
+
 def _entry5(blk: _BlockV5) -> Entry:
     body, pos = blk.body, blk.pos
     file_flags, pos = _vint(body, pos)
@@ -496,11 +506,11 @@ def _entry5(blk: _BlockV5) -> Entry:
 
     mtime = None
     if file_flags & 0x0002:
-        mtime = float(struct.unpack_from("<I", body, pos)[0])
+        mtime = float(_uint32(body, pos))
         pos += 4
     crc = None
     if file_flags & 0x0004:
-        crc = struct.unpack_from("<I", body, pos)[0]
+        crc = _uint32(body, pos)
         pos += 4
 
     comp_info, pos = _vint(body, pos)
@@ -718,8 +728,9 @@ def walk_segment(
 ) -> tuple[list[Entry], int]:
     """One bounded stretch of the chain, plus the offset the walk stopped at."""
     cursor = Cursor(start)
-    entries = list(
-        walk(fp, info=info, links=links, start=start, stop=stop, cursor=cursor, publish=False)
+    entries = budget_mod.gather(
+        fp,
+        walk(fp, info=info, links=links, start=start, stop=stop, cursor=cursor, publish=False),
     )
     return entries, cursor.offset
 
@@ -872,8 +883,29 @@ def _block5_bytes(htype: int, flags: int, fields: bytes) -> bytes:
     return struct.pack("<I", zlib.crc32(size + head)) + size + head
 
 
-def synthesize(fp, info: RarInfo, run: list[Entry]) -> bytes:
-    """Build a small archive holding just ``run``, for handing to an external helper.
+def _helper_run(run: list[Entry]) -> list[Entry]:
+    """What of a solid run may be shown to an external program.
+
+    The helper creates whatever the headers describe. A link followed by a file written
+    through it is how an archive escapes the directory it is unpacked in (CVE-2022-30333
+    in unrar itself), and whether that works should not depend on which unrar is installed.
+    A link that carries no data contributes nothing to the dictionary and is left out; one
+    that does cannot be left out, so the run is refused.
+    """
+    keep = []
+    for entry in run:
+        if entry.kind == FILE:
+            _check_member_path(entry.path)
+            keep.append(entry)
+        elif (entry.locator or {}).get("csize"):
+            raise RarError(
+                f"refusing to unpack this member: it can only be reached through "
+                f"{entry.path!r}, which is a {entry.kind} and not a regular file")
+    return keep
+
+
+def synthesize(fp, info: RarInfo, run: list[Entry]) -> Iterator[bytes]:
+    """A small archive holding just ``run``, for handing to an external helper.
 
     Every file header is copied byte for byte out of the source archive, so nothing has
     to be re-CRCed and no mistake here can corrupt a name, a size or a method. Only the
@@ -881,27 +913,22 @@ def synthesize(fp, info: RarInfo, run: list[Entry]) -> bytes:
     can be cleared: copying a volume's main header would send the helper looking for the
     next volume, which is a different URL we deliberately do not guess.
     """
-    for entry in run:
-        _check_member_path(entry.path)
-
     if info.version == 5:
-        out = bytearray(SIGNATURE_V5)
-        out += _block5_bytes(BLOCK_MAIN_V5, 0, _vint_bytes(0))
+        yield SIGNATURE_V5 + _block5_bytes(BLOCK_MAIN_V5, 0, _vint_bytes(0))
     else:
-        out = bytearray(SIGNATURE_V4)
-        out += _block4_bytes(BLOCK_MAIN_V4, 0, struct.pack("<HI", 0, 0))
+        yield SIGNATURE_V4 + _block4_bytes(BLOCK_MAIN_V4, 0, struct.pack("<HI", 0, 0))
 
     for entry in run:
         loc = entry.locator or {}
         offset, length = loc["hdr"]
-        # The header is immediately followed by its data, so this is one range request.
-        out += _pread(fp, offset, length + loc["csize"])
+        # The header is immediately followed by its data, so this is one range request
+        # for all but the largest members.
+        yield from budget_mod.pieces(fp, offset, length + loc["csize"])
 
     if info.version == 5:
-        out += _block5_bytes(BLOCK_END_V5, 0x0004, _vint_bytes(0))
+        yield _block5_bytes(BLOCK_END_V5, 0x0004, _vint_bytes(0))
     else:
-        out += _end_block4()
-    return bytes(out)
+        yield _end_block4()
 
 
 def _block4_bytes(htype: int, flags: int, tail: bytes) -> bytes:
@@ -909,7 +936,21 @@ def _block4_bytes(htype: int, flags: int, tail: bytes) -> bytes:
     return struct.pack("<H", zlib.crc32(body) & 0xFFFF) + body
 
 
-def run_helper(blob: bytes, entry: Entry) -> bytes:
+def _bounded_command(argv: list[str], largest: int) -> list[str]:
+    """``argv`` with a limit on the size of any one file it may write.
+
+    Through the shell's ``ulimit`` and not ``preexec_fn``, which is unsafe in a process
+    with threads. The unit is 512 bytes in some shells and 1024 in others, so the limit
+    is somewhere between the declared size and twice that.
+    """
+    if os.name != "posix":
+        return argv
+    return ["/bin/sh", "-c", 'ulimit -f "$1"; shift; exec "$@"', "sh",
+            str(largest // 512 + 2048)] + argv
+
+
+def run_helper(archive: Iterable[bytes], run: list[Entry], entry: Entry,
+               budget: budget_mod.Budget) -> Iterator[bytes]:
     """Decompress one member by handing a synthetic archive to ``unrar`` or ``7z``.
 
     The whole synthetic archive is extracted rather than naming the member on the command
@@ -917,6 +958,9 @@ def run_helper(blob: bytes, entry: Entry) -> bytes:
     put in it anyway. The result is then checked against the size and CRC the real header
     promised, so a helper that writes anything unexpected to disk fails loudly instead of
     handing back quietly wrong bytes.
+
+    The helper is given a time limit, a limit on the files it writes, and nowhere to write
+    but a private temporary directory.
     """
     helper = helper_argv()
     if helper is None:
@@ -925,55 +969,75 @@ def run_helper(blob: bytes, entry: Entry) -> bytes:
             f"(or 7z built with its RAR plugin) — there is no pure-Python RAR decoder. "
             f"Listing, and extracting stored members, work without it."
         )
+    sizes = [e.size for e in run]
+    budget.output(sum(sizes), f"{entry.path!r} with the members it depends on")
+    # A size of zero can mean that the archiver did not know it.
+    largest = max(sizes) if all(sizes) else budget.max_output
 
-    loc = entry.locator or {}
     with tempfile.TemporaryDirectory(prefix="rvtree-rar-") as tmp:
         archive_path = os.path.join(tmp, "member.rar")
         out_dir = os.path.join(tmp, "out")
         os.mkdir(out_dir)
         with open(archive_path, "wb") as fh:
-            fh.write(blob)
+            for block in archive:
+                fh.write(block)
 
         if helper[0] == "unrar":
             argv = list(helper) + [archive_path, out_dir + os.sep]
         else:
             argv = list(helper) + [f"-o{out_dir}", archive_path]
-        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True)
+        seconds = HELPER_SECONDS + (sum(sizes) + os.path.getsize(archive_path)) // HELPER_RATE
+        with tempfile.TemporaryFile(dir=tmp) as said:
+            try:
+                proc = subprocess.run(_bounded_command(argv, largest), stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=said, timeout=seconds)
+            except subprocess.TimeoutExpired as exc:
+                raise HelperFailed(f"{helper[0]} was still running after {seconds} seconds "
+                                   f"and was stopped") from exc
+            said.seek(max(0, said.seek(0, os.SEEK_END) - 200))
+            tail = said.read().decode("utf-8", "replace").strip()
 
         target = os.path.join(out_dir, entry.path)
-        if not os.path.isfile(target):
-            tail = (proc.stderr or proc.stdout or b"")[-200:].decode("utf-8", "replace").strip()
+        try:
+            regular = stat.S_ISREG(os.lstat(target).st_mode)
+        except (OSError, ValueError):
+            regular = False
+        inside = os.path.realpath(target).startswith(os.path.realpath(out_dir) + os.sep)
+        if not (regular and inside):
             raise HelperFailed(
                 f"{helper[0]} exited {proc.returncode} without producing {entry.path!r}"
                 + (f": {tail}" if tail else "")
             )
         with open(target, "rb") as fh:
-            data = fh.read()
-
-    _verify(data, loc, entry.path, helper[0])
-    return data
+            yield from _verified(iter(lambda: fh.read(1 << 20), b""), entry, helper[0])
 
 
-def _verify(data: bytes, loc: dict, path: str, source: str) -> None:
+def _verified(blocks: Iterable[bytes], entry: Entry, source: str) -> Iterator[bytes]:
+    """Pass data through, and fail at the end if it is not what the header promised."""
+    loc, path = entry.locator or {}, entry.path
+    length = crc = 0
+    for block in blocks:
+        length += len(block)
+        crc = zlib.crc32(block, crc)
+        yield block
     expected = loc.get("size")
-    if expected and len(data) != expected:
+    if expected and length != expected:
         raise HelperFailed(
-            f"{source} produced {len(data)} bytes for {path!r}, not the {expected} its "
+            f"{source} produced {length} bytes for {path!r}, not the {expected} its "
             f"header promises"
         )
-    crc = loc.get("crc")
-    if crc is not None and zlib.crc32(data) != crc:
+    if loc.get("crc") is not None and crc != loc["crc"]:
         raise HelperFailed(f"{source} produced {path!r} with the wrong CRC32")
 
 
-def extract_member(
+def iter_member(
     fp,
     entry: Entry,
     info: RarInfo,
     run: Optional[list[Entry]] = None,
     force_helper: bool = False,
-) -> bytes:
-    """Fetch one member's bytes, touching as little of the archive as possible.
+) -> Iterator[bytes]:
+    """One member's bytes, touching as little of the archive as possible.
 
     ``force_helper`` sends a stored member through the synthesis path anyway. That has no
     use in production and every use in testing: it exercises the exact byte layout handed
@@ -989,8 +1053,12 @@ def extract_member(
         raise EncryptedArchive(f"{entry.path!r} is encrypted and needs a password")
 
     if loc.get("method") == 0 and not force_helper:
-        data = _pread(fp, loc["offset"], loc["csize"])
-        _verify(data, loc, entry.path, "the archive")
-        return data
+        return _verified(budget_mod.pieces(fp, loc["offset"], loc["csize"]), entry, "the archive")
+    run = _helper_run(run or [entry])
+    return run_helper(synthesize(fp, info, run), run, entry, budget_mod.of(fp))
 
-    return run_helper(synthesize(fp, info, run or [entry]), entry)
+
+def extract_member(fp, entry: Entry, info: RarInfo, run: Optional[list[Entry]] = None,
+                   force_helper: bool = False) -> bytes:
+    """``iter_member`` in one piece, for a caller that wants the bytes in memory."""
+    return b"".join(iter_member(fp, entry, info, run, force_helper))

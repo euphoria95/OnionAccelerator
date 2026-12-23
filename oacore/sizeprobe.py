@@ -27,11 +27,14 @@ class SizeProbe(NamedTuple):
 
     `size is None` means undetermined, which is not the same as unreachable:
     `reachable` says whether any probe got an answer out of the server at all.
+    `refused` narrows an unreachable one: no connection could be made, which over Tor is
+    as likely to be this proxy's fault as the site's, so it is worth asking another.
     """
     size: Optional[int] = None
     reachable: bool = False
     source: str = ""
     error: Optional[str] = None
+    refused: bool = False
 
 
 def _positive_int(value) -> Optional[int]:
@@ -205,7 +208,8 @@ def probe_remote_size_ex(url, proxy, ua=None):
                 # unreachable, so the remaining probes would fail the same way on the
                 # same proxy. Stop rather than spend another 2 x REQUEST_TIMEOUT.
                 logger.debug(f"{label} for {url} (proxy={proxy}) could not connect: {e}")
-                return SizeProbe(reachable=reachable, error=str(e)), Validators()
+                return (SizeProbe(reachable=reachable, error=str(e), refused=not reachable),
+                        Validators())
             except requests.RequestException as e:
                 # Read timeout, too many redirects, malformed response: this probe is
                 # out, but another method may still get an answer.

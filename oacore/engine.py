@@ -27,6 +27,10 @@ What replaces it:
   Slow lanes  A piece running far below the median lane for a sustained window is
               cancelled, requeued, and its lane rotated onto a new circuit.
   Endgame     The last few pieces are raced on two lanes and the first to finish wins.
+  Dead lanes  A request that never reached the site says nothing about the piece, so it is
+              not charged to it: the daemon is parked, briefly and then for longer, and the
+              piece goes to another one. Only when every daemon has been refused, for
+              `outage_grace` seconds on end, is the site called unreachable.
   Partial     A piece that exhausts its retries stops the job but deletes nothing: the
               file stays resumable.
 
@@ -58,6 +62,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any, Callable, Optional, Sequence
+from urllib.parse import urlsplit
+
+import requests
 
 from .common import _check_response, explain_error, logger
 from .config import DEFAULT_RETRIES, TRANSFER_TIMEOUT
@@ -78,6 +85,10 @@ DEFAULT_PIECE_SIZE = 4 * 1024 * 1024
 # per-call overhead for it.
 READ_SIZE = 16 * 1024
 HASH_BLOCK = 1024 * 1024
+# How long to wait for a lane: before looking up again to see whether the job is over, and
+# before concluding that something is wedged.
+LANE_POLL = 5.0
+LANE_WAIT = 600.0
 
 
 def plan_pieces(size: int, piece_size: int) -> list[tuple[int, int]]:
@@ -95,11 +106,14 @@ class EngineConfig:
     retries: int = DEFAULT_RETRIES          # attempts per piece before the job gives up
     timeout: tuple = TRANSFER_TIMEOUT       # (connect, read)
     fresh: bool = False                     # discard any journal and start over
-    endgame_pieces: int = 3                 # race the last N pieces on two lanes; 0 = never
+    endgame_pieces: int = 3                 # race a late piece among the last N on a second lane; 0 = never
+    race_factor: float = 2.0                # "late": running this many times the median finished piece
+    race_floor: float = 1.0                 # ...and never earlier than this many seconds
     slow_window: float = 20.0               # seconds a piece must be slow before it is cancelled
     slow_ratio: float = 0.1                 # "far below": under this fraction of the median; 0 = off
     slow_min_lanes: int = 4                 # lanes that must have a rate before there is a median
     slow_max_cancels: int = 2               # per piece, so a uniformly bad path cannot thrash
+    outage_grace: float = 60.0              # seconds every lane must be refused before giving up
     drain_grace: float = 10.0               # after a piece gives up, seconds in-flight ones may finish
     verify: Any = None                      # None: rvtree's default (off; the onion authenticates)
     file_mode: int = 0o644
@@ -134,6 +148,38 @@ class _Stale(Exception):
 
 class _Cancelled(Exception):
     pass
+
+
+class _Unreachable(Exception):
+    """No answer at all: the daemon is gone, or its circuit never reached the site."""
+
+
+class _Refusals:
+    """Who has been refused since the last sign of life, and for how long.
+
+    One daemon that is refused is a dead daemon. All of them refused, once, is a site that
+    is restarting. All of them refused for a whole grace period is a site that is gone, and
+    that is the only one of the three worth ending a job for.
+    """
+
+    def __init__(self) -> None:
+        self.since = 0.0
+        self.count = 0
+        self.addresses: set[str] = set()
+
+    def add(self, address: str) -> None:
+        if not self.addresses:
+            self.since = time.monotonic()
+        self.count += 1
+        self.addresses.add(address)
+
+    def clear(self) -> None:
+        self.count = 0
+        self.addresses.clear()
+
+    def conclusive(self, everyone: set[str], cfg: EngineConfig) -> bool:
+        return (self.count >= cfg.retries and self.addresses >= everyone
+                and time.monotonic() - self.since >= cfg.outage_grace)
 
 
 _RV = None
@@ -235,7 +281,7 @@ def _hash_range(fh, start: int, end: int) -> str:
 
 class _Piece:
     __slots__ = ("i", "start", "end", "state", "failures", "fetches", "cancels", "owners",
-                 "reserved", "last_endpoint", "sha", "lane")
+                 "reserved", "last_endpoint", "refusals", "sha", "lane")
 
     def __init__(self, i: int, start: int, end: int):
         self.i, self.start, self.end = i, start, end
@@ -244,6 +290,7 @@ class _Piece:
         self.owners: list[_Attempt] = []    # attempts running right now
         self.reserved = 0                   # workers that picked it and are waiting for a lane
         self.last_endpoint = None
+        self.refusals = _Refusals()         # lanes that never got through with this one
         self.sha = None
         self.lane = None
 
@@ -309,6 +356,8 @@ class Downloader:
                     index, endpoint.proxy_url, agents[index], self.cfg.timeout, verify)))
         self.lanes = lanes
         self.pool = rv.LanePool(lanes)
+        self._addresses = {endpoint.address for endpoint in endpoint_objs}
+        self._outages: dict[str, _Refusals] = {}        # by host
 
         self._lock = threading.Lock()
         # Threads are cheap to wait with and dear to multiply: a job asks for as many
@@ -356,20 +405,86 @@ class Downloader:
         if self.progress is not None and n:
             self.progress(n)
 
+    def heard_from(self, url: str) -> None:
+        """The site answered somebody, whatever it said: it is not down."""
+        with self._lock:
+            outage = self._outages.get(urlsplit(url).netloc)
+            if outage is not None:
+                outage.clear()
+
+    def refused(self, url: str, address: str) -> bool:
+        """Record a lane that got no answer. True once that means the site is gone.
+
+        Kept per host and shared by every file on it, so a list of a thousand URLs on a
+        dead site waits out the grace once and not a thousand times.
+        """
+        with self._lock:
+            outage = self._outages.setdefault(urlsplit(url).netloc, _Refusals())
+            outage.add(address)
+            return outage.conclusive(self._addresses, self.cfg)
+
+    def next_lane(self, refusals: _Refusals, last_endpoint, wait: float = LANE_POLL):
+        """A lane for the next try, away from the ones that already failed this piece."""
+        avoid = set(refusals.addresses)
+        if last_endpoint is not None:
+            avoid.add(last_endpoint.address)
+        if avoid >= self._addresses:        # they have all had a turn: start another round
+            avoid = {last_endpoint.address} if last_endpoint is not None else set()
+        return self.pool.acquire(exclude=avoid, timeout=wait, patient=True)
+
     def probe(self, url: str):
-        """(SizeProbe, Validators) for `url`, asked of whichever lane is free.
+        """(SizeProbe, Validators) for `url`, from the first lane that gets through.
+
+        A probe that settles for one dead lane costs far more than itself: with no size
+        there are no pieces, so the whole file would go down a single circuit with nothing
+        to resume it from.
+        """
+        refusals = _Refusals()
+        while True:
+            lane = self.next_lane(refusals, None, LANE_WAIT)
+            try:
+                probe, validators = self._probe_on(lane, url)
+                if not probe.refused:
+                    self.pool.mark_alive(lane.endpoint)
+                    self.heard_from(url)
+                    return probe, validators
+                self.pool.mark_dead(lane.endpoint)
+                lane.circuit.rotate()
+            finally:
+                self.pool.release(lane)
+            refusals.add(lane.endpoint.address)
+            logger.warning(f"No answer about {url} on lane {lane.index}: {probe.error}; "
+                           f"asking another lane")
+            if self.refused(url, lane.endpoint.address):
+                raise _Unreachable(f"no lane could reach the site; last error: {probe.error}")
+
+    def _probe_on(self, lane, url: str):
+        """The size probe, on one lane.
 
         Sent through that lane's own credentialed proxy, so the probe rides the circuit
         and wears the User-Agent the pieces will: a probe on the daemon's shared circuit
         would be a second, anonymous identity asking about the same file.
         """
-        lane = self.pool.acquire()
+        proxy = lane.circuit.session.proxies.get("http")
+        spec = proxy.split("://", 1)[1] if proxy else None
+        return probe_remote_size_ex(url, spec, self.lane_user_agents[lane.index])
+
+    def open(self, lane, url: str, headers: Optional[dict] = None):
+        """GET on one lane, telling "no answer" apart from every other way to fail.
+
+        A certificate that does not verify is a ConnectionError to requests, but it is an
+        answer: another lane would be given the same one.
+        """
+        rv = _rv()
         try:
-            proxy = lane.circuit.session.proxies.get("http")
-            spec = proxy.split("://", 1)[1] if proxy else None
-            return probe_remote_size_ex(url, spec, self.lane_user_agents[lane.index])
-        finally:
-            self.pool.release(lane)
+            response, _ = rv.gate.get(lane.circuit.session, url, headers=headers,
+                                      timeout=self.cfg.timeout, verify=lane.circuit.verify)
+        except requests.exceptions.SSLError:
+            raise
+        except requests.exceptions.ConnectionError as exc:
+            raise _Unreachable(explain_error(exc)) from exc
+        self.heard_from(url)
+        return response
 
     def reserve_workers(self, want: int) -> int:
         """Workers a job may start: what it wants, within the budget, and never fewer than one."""
@@ -648,7 +763,7 @@ class _Job:
 
     # -- sequential: no size, or one piece -----------------------------------------
     def _sequential(self, size: Optional[int], validators: Validators) -> DownloadResult:
-        rv, cfg, dl, r = _rv(), self.cfg, self.dl, self.result
+        cfg, dl, r = self.cfg, self.dl, self.result
         r.size, r.pieces_total = size, 1
         header = {"kind": "job", "job_id": dl.job_id, "url": self.url, "path": self.out,
                   "size": size, "piece_size": None, "pieces": 1, "etag": validators.etag,
@@ -656,12 +771,12 @@ class _Job:
                   "resumed_pieces": 0}
         dl.emit(EVENT_DOWNLOAD_START, header)
         last_endpoint, reason = None, "no attempt was made"
-        for attempt in range(cfg.retries):
-            lane = dl.pool.acquire(exclude=last_endpoint)
+        failures, refusals, gone = 0, _Refusals(), False
+        while failures < cfg.retries and not gone:
+            lane = dl.next_lane(refusals, last_endpoint, LANE_WAIT)
             tmp, got = None, 0
             try:
-                response, _ = rv.gate.get(lane.circuit.session, self.url, timeout=cfg.timeout,
-                                          verify=lane.circuit.verify)
+                response = dl.open(lane, self.url)
                 try:
                     _check_response(self.url, response)
                     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.out) or ".",
@@ -704,9 +819,15 @@ class _Job:
                 lane.circuit.rotate()
                 r.rotations += 1
                 last_endpoint = lane.endpoint
-                if attempt < cfg.retries - 1:
-                    logger.warning(f"Retrying {self.url} ({attempt + 2}/{cfg.retries}) on a "
-                                   f"different lane")
+                if isinstance(exc, _Unreachable):
+                    refusals.add(lane.endpoint.address)
+                    gone = (dl.refused(self.url, lane.endpoint.address)
+                            or refusals.conclusive(dl._addresses, cfg))
+                else:
+                    failures += 1
+                if failures < cfg.retries and not gone:
+                    logger.warning(f"Retrying {self.url} on a different lane "
+                                   f"({failures} of {cfg.retries} attempts used)")
             finally:
                 dl.pool.release(lane)
         return self._fail(reason, persist=False)
@@ -744,6 +865,7 @@ class _Transfer:
         self.drain_deadline = 0.0
         self.failure: Optional[tuple] = None     # (reason, piece index)
         self.stale: Optional[_Stale] = None
+        self.durations: list[float] = []         # how long each finished piece took, for "late"
         self.lane_pieces: collections.Counter = collections.Counter()
         self.live: list[_Attempt] = []
 
@@ -820,7 +942,6 @@ class _Transfer:
                     piece = self.pieces[self.pending.popleft()]
                     piece.state = "active"
                     piece.reserved += 1
-                    exclude = piece.last_endpoint
                     racing = False
                 else:
                     piece = self._race_candidate()
@@ -835,17 +956,36 @@ class _Transfer:
             if racing:
                 return piece, lane, True
             # Outside the lock: waiting for a lane must not stall everyone's commits.
-            return piece, pool.acquire(exclude=exclude), False
+            while True:
+                try:
+                    return piece, self.dl.next_lane(piece.refusals, piece.last_endpoint), False
+                except _rv().TransportError:        # every lane is busy or parked: keep waiting
+                    with self.cv:
+                        if self.halt or self.failing:
+                            piece.reserved -= 1
+                            return None
 
     def _race_candidate(self) -> Optional[_Piece]:
-        """A piece worth running twice: one of the last few, running once, on one lane."""
+        """A *late* piece among the last few, running once, on one lane.
+
+        Racing every one of the last pieces the moment a lane goes idle looks harmless and is
+        not: when the lanes are equal the pieces finish together, so every race is a second
+        copy of bytes that were about to arrive (measured: a 16 MiB file over four equal lanes
+        was served 24 MiB). A race pays only for a piece that is behind, so "behind" is
+        defined against what the other pieces actually did: `race_factor` times the median
+        finished piece, and no sooner than `race_floor`. With nothing finished yet there is
+        nothing to compare with, and nothing is raced.
+        """
         cfg = self.cfg
-        if cfg.endgame_pieces <= 0 or len(self.pieces) < 2:
+        if cfg.endgame_pieces <= 0 or len(self.pieces) < 2 or not self.durations:
             return None
         left = [p for p in self.pieces if p.state != "done"]
         if not left or len(left) > cfg.endgame_pieces:
             return None
-        runnable = [p for p in left if len(p.owners) == 1 and p.reserved == 0]
+        late = max(cfg.race_floor, cfg.race_factor * statistics.median(self.durations))
+        now = time.monotonic()
+        runnable = [p for p in left if len(p.owners) == 1 and p.reserved == 0
+                    and now - p.owners[0].started >= late]
         return min(runnable, key=lambda p: p.owners[0].started, default=None)
 
     # -- one attempt ---------------------------------------------------------------
@@ -884,15 +1024,27 @@ class _Transfer:
             dl.pool.mark_dead(lane.endpoint)
             reason = explain_error(exc)
             with self.cv:
-                piece.failures += 1
                 piece.last_endpoint = lane.endpoint
-                logger.warning(f"piece {piece.i} ({piece.start}-{piece.end}) failed on lane "
-                               f"{lane.index}: {reason}; attempt {piece.failures} of "
-                               f"{cfg.retries}")
-                if piece.failures >= cfg.retries and piece.state != "done" and self.halt is None:
-                    self._begin_failure(f"piece {piece.i} (bytes {piece.start}-{piece.end}) "
-                                        f"failed {piece.failures} times; last error: {reason}",
-                                        piece.i)
+                where = f"piece {piece.i} (bytes {piece.start}-{piece.end})"
+                verdict = None
+                if isinstance(exc, _Unreachable):
+                    # Not an attempt at the piece: the request never got there.
+                    piece.refusals.add(lane.endpoint.address)
+                    logger.warning(f"{where} got no answer on lane {lane.index}: {reason}; "
+                                   f"lane parked, piece requeued")
+                    if dl.refused(self.url, lane.endpoint.address):
+                        verdict = f"no lane could reach the site; last error: {reason}"
+                    elif piece.refusals.conclusive(dl._addresses, cfg):
+                        verdict = f"{where} got no answer on any lane; last error: {reason}"
+                else:
+                    piece.failures += 1
+                    logger.warning(f"{where} failed on lane {lane.index}: {reason}; attempt "
+                                   f"{piece.failures} of {cfg.retries}")
+                    if piece.failures >= cfg.retries:
+                        verdict = (f"{where} failed {piece.failures} times; "
+                                   f"last error: {reason}")
+                if verdict and piece.state != "done" and self.halt is None:
+                    self._begin_failure(verdict, piece.i)
         else:
             dl.pool.mark_alive(lane.endpoint)
             self._commit(att, body, digest)
@@ -917,8 +1069,7 @@ class _Transfer:
         headers = {"Range": f"bytes={piece.start}-{piece.end}"}
         if self.if_range:
             headers["If-Range"] = self.if_range
-        response, _ = rv.gate.get(lane.circuit.session, self.url, headers=headers,
-                                  timeout=self.cfg.timeout, verify=lane.circuit.verify)
+        response = self.dl.open(lane, self.url, headers)
         try:
             # An HTML error page served with 200 is an error page, not "the server ignored
             # my Range": the same check the whole-file path always had, and first, so that
@@ -983,6 +1134,7 @@ class _Transfer:
             self._write_at(piece.start, body)
             piece.state, piece.sha, piece.lane = "done", digest, lane.index
             self.done_count += 1
+            self.durations.append(elapsed)
             self.lane_pieces[lane.index] += 1
             record = {"kind": "piece", "url": self.url, "i": piece.i, "status": "done",
                       "sha256": digest, "lane": lane.index, "attempts": piece.fetches}

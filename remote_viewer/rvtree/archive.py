@@ -2,20 +2,27 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
 import lzma
 import posixpath
+import errno
+import struct
 import tarfile
 import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
-from typing import Iterator, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
 from . import progress
 from .formats import detect as detect_mod
 from .formats import rar, sevenzip, tarwalk, xz, zipfmt
-from .model import FILE, Entry, Listing
+from .errors import ArchiveError, BudgetExceeded, PasswordRequired  # noqa: F401 - re-exported
+from .budget import Budget
+from .model import DIR, FILE, Entry, Listing
 from .transport import Capabilities, HttpRangeFile, Transport, probe, spool
+from .transport.spoolfile import SpooledFile
 from .util import human_bytes, human_duration
 
 log = logging.getLogger(__name__)
@@ -23,10 +30,6 @@ log = logging.getLogger(__name__)
 # Enough compressed input to yield the ~1 KiB of plaintext needed to spot a tar header,
 # and small enough to stay cheap on an archive with no random access at all.
 SNIFF_PREFIX = 64 * 1024
-
-
-class ArchiveError(RuntimeError):
-    pass
 
 
 class UnsupportedFormat(ArchiveError):
@@ -40,7 +43,14 @@ class MisidentifiedFormat(ArchiveError):
 # What the stdlib parsers raise when handed something that is not their format. Kept
 # narrow on purpose: this converts a wrong guess into an explanation, and must not
 # swallow a genuine bug in the walkers.
-PARSER_ERRORS = (tarfile.TarError, zipfile.BadZipFile, lzma.LZMAError, EOFError)
+PARSER_ERRORS = (tarfile.TarError, zipfile.BadZipFile, lzma.LZMAError, zlib.error, EOFError)
+
+# What they raise when the bytes are their format but were written to be awkward: a date
+# in the year 60000, a zip "version 11.1", a header that stops in the middle of a field.
+# Converted only here, around the parsers, where such an exception can only be about the
+# archive; anywhere else it is a bug and should look like one.
+HOSTILE_ERRORS = PARSER_ERRORS + (
+    struct.error, IndexError, ValueError, OverflowError, NotImplementedError, RecursionError)
 
 
 @dataclasses.dataclass
@@ -124,6 +134,8 @@ class Archive:
     _sevenzip: Optional[sevenzip.SevenZipArchive] = None
     _rar: Optional[rar.RarInfo] = None
     _rar_members: dict = dataclasses.field(default_factory=dict)
+    _zip: Optional[zipfile.ZipFile] = None
+    _tar_members: dict = dataclasses.field(default_factory=dict)
 
     @property
     def url(self) -> str:
@@ -138,6 +150,19 @@ class Archive:
         if self._sevenzip is None:
             self._sevenzip = sevenzip.read_archive(self.source)
         return self._sevenzip
+
+    def zipfile(self) -> zipfile.ZipFile:
+        """Read the zip central directory once."""
+        if self._zip is None:
+            self._zip = zipfmt.open_zip(self.source)
+        return self._zip
+
+    def tar_member(self, path: str) -> Optional[Entry]:
+        """Locate a member of a plain tar, cached for the same reason as ``rar_member``."""
+        if path not in self._tar_members:
+            self._tar_members[path] = next(
+                (e for e in tarwalk.walk(self.source) if e.path == path), None)
+        return self._tar_members[path]
 
     def rarinfo(self) -> rar.RarInfo:
         """Read the RAR signature and main header once; two small reads."""
@@ -162,22 +187,27 @@ def open_archive(
     fmt: Optional[str] = None,
     spool_to: Optional[str] = None,
     allow_spool: bool = False,
+    budget: Optional[Budget] = None,
 ) -> Archive:
     """Open a URL and identify what it holds, without over-fetching.
 
     ``fmt`` forces a parser and skips detection entirely, for the cases where the bytes
     and the server both mislead. ``allow_spool`` is the caller saying it accepts a whole
     download if the server turns out to refuse ranges; ``spool_to`` names where to keep it.
+    ``budget`` holds the limits on what the archive may make us do; see ``budget.py``.
     """
+    budget = budget or Budget()
     bar = progress.get()
     bar.stage("probe", url)
     caps = probe(transport, url)
     if caps.accepts_ranges:
         # The probe already learned both, so this reader starts warm rather than
         # spending a second round trip on a question just answered.
-        source = HttpRangeFile(transport, url, size=caps.size, headers=caps.headers)
+        source = HttpRangeFile(transport, url, size=caps.size, headers=caps.headers,
+                               budget=budget)
     else:
         source = _spooled(transport, url, caps, spool_to, allow_spool, bar)
+        source.budget = budget
 
     bar.stage("detect", human_bytes(source.size))
     det = detect_mod.identify(source, url, headers=source.headers, override=fmt)
@@ -185,7 +215,8 @@ def open_archive(
 
     if arc.fmt in (detect_mod.XZ, detect_mod.TAR_XZ):
         bar.stage("index", "reading the xz block index")
-        arc.xz_index = xz.read_index(source)
+        with _parsing(arc):
+            arc.xz_index = xz.read_index(source)
         if arc.fmt == detect_mod.XZ and not fmt:
             bar.stage("sniff", "is there a tar inside?")
             _sniff_tar_in_xz(arc, det)
@@ -293,16 +324,33 @@ def _misparsed(arc: Archive, exc: Exception) -> MisidentifiedFormat:
     )
 
 
-def _guarded(arc: Archive, entries: Iterator[Entry]) -> Iterator[Entry]:
-    """Wrap an entry stream so a parser rejecting the bytes becomes an explanation.
+@contextlib.contextmanager
+def _parsing(arc: Archive):
+    """Turn whatever a parser throws at hostile or damaged bytes into an ``ArchiveError``."""
+    try:
+        yield
+    except ArchiveError:
+        raise
+    except HOSTILE_ERRORS as exc:
+        raise _misparsed(arc, exc) from exc
+    except OSError as exc:
+        # Seeking to a negative offset, which is what a false size leads to.
+        if exc.errno != errno.EINVAL:
+            raise
+        raise _misparsed(arc, exc) from exc
+
+
+def _guarded(arc: Archive, entries: Callable[[], Iterable[Entry]]) -> Iterator[Entry]:
+    """An entry stream in which a parser rejecting the bytes becomes an explanation.
 
     A generator, because the walkers are lazy: the failure usually lands on the first
-    ``next()``, long after ``list_archive`` returned.
+    ``next()``, long after ``list_archive`` returned. It is also where entries are counted
+    against the limit, once each, whichever walker produced them.
     """
-    try:
-        yield from entries
-    except PARSER_ERRORS as exc:
-        raise _misparsed(arc, exc) from exc
+    with _parsing(arc):
+        for entry in entries():
+            arc.source.budget.entry()
+            yield entry
 
 
 def list_archive(
@@ -323,10 +371,10 @@ def list_archive(
     fmt = arc.fmt
 
     if fmt == detect_mod.ZIP:
-        return _guarded(arc, zipfmt.walk(arc.source))
+        return _guarded(arc, lambda: map(zipfmt.to_entry, arc.zipfile().infolist()))
 
     if fmt == detect_mod.SEVENZIP:
-        return iter(arc.sevenzip().entries)
+        return _guarded(arc, lambda: arc.sevenzip().entries)
 
     if fmt == detect_mod.RAR:
         # No stream position to sample: the RAR walker drives its own positional reads
@@ -334,19 +382,20 @@ def list_archive(
         if segments > 1:
             return _guarded(
                 arc,
-                rar.walk_parallel(
+                lambda: rar.walk_parallel(
                     arc.source, info=arc.rarinfo(), limit=limit, segments=segments
                 ),
             )
-        return _guarded(arc, rar.walk(arc.source, info=arc.rarinfo(), limit=limit))
+        return _guarded(arc, lambda: rar.walk(arc.source, info=arc.rarinfo(), limit=limit))
 
     if fmt == detect_mod.TAR:
         if segments > 1:
             # Deliberately no ``walk_source``: several walkers hold several positions,
             # and sampling one of them would draw a bar that runs backwards.
-            return _guarded(arc, tarwalk.walk_parallel(arc.source, limit=limit, segments=segments))
+            return _guarded(arc, lambda: tarwalk.walk_parallel(
+                arc.source, limit=limit, segments=segments))
         arc.walk_source = arc.source
-        return _guarded(arc, tarwalk.walk(arc.source, limit=limit))
+        return _guarded(arc, lambda: tarwalk.walk(arc.source, limit=limit))
 
     if fmt in (detect_mod.TAR_XZ, detect_mod.XZ):
         index = arc.xz_index or xz.read_index(arc.source)
@@ -364,7 +413,7 @@ def list_archive(
             return iter([Entry(path=name, size=index.uncompressed_size, kind=FILE)])
         stream = _xz_stream(arc, index, circuits, limit_blocks)
         arc.walk_source = stream
-        return _guarded(arc, _releasing(stream, tarwalk.walk(stream, limit=limit)))
+        return _guarded(arc, lambda: _releasing(stream, tarwalk.walk(stream, limit=limit)))
 
     raise UnsupportedFormat(_explain(arc))
 
@@ -418,44 +467,61 @@ def collect(arc: Archive, **kwargs) -> Listing:
 # ------------------------------------------------------------------- extraction
 
 
-def extract(arc: Archive, path: str, circuits: int = 1) -> bytes:
-    """Fetch one member's bytes, touching as little of the archive as possible.
+def iter_member(arc: Archive, path: str, circuits: int = 1) -> Iterator[bytes]:
+    """One member's bytes, a bounded piece at a time, touching as little as possible.
+
+    Nothing is held but the piece in hand, and no more than ``--max-output`` is ever
+    produced. Checksums, where the format has them, are only known to be right when the
+    last piece has been taken, so a caller writing to disk must not keep the file unless
+    the iteration ends normally.
 
     ``circuits`` only reaches the ``.tar.xz`` path, where reaching a member means walking
-    the tar inside the stream — the same walk ``list_archive`` parallelises, and until now
-    the only one that was left serial no matter how many lanes were available.
+    the tar inside the stream, the same walk ``list_archive`` parallelises.
     """
+    budget = arc.source.budget
+    written = 0
+    with _parsing(arc):
+        for block in _member(arc, path, circuits):
+            written += len(block)
+            budget.output(written, repr(path))
+            yield block
+
+
+def extract(arc: Archive, path: str, circuits: int = 1) -> bytes:
+    """``iter_member`` in one piece, for a caller that wants the bytes in memory."""
+    return b"".join(iter_member(arc, path, circuits))
+
+
+def _member(arc: Archive, path: str, circuits: int) -> Iterator[bytes]:
     fmt = arc.fmt
+    budget = arc.source.budget
 
-    try:
-        if fmt == detect_mod.ZIP:
-            with zipfmt.open_member(arc.source, path) as fh:
-                return fh.read()
+    if fmt == detect_mod.ZIP:
+        info = zipfmt.find(arc.zipfile(), path)
+        _regular(zipfmt.to_entry(info), path, allow_link=True)
+        budget.output(info.file_size, repr(path))
+        return zipfmt.iter_member(arc.source, info)
 
-        if fmt == detect_mod.SEVENZIP:
-            return _extract_7z(arc, path)
+    if fmt == detect_mod.SEVENZIP:
+        parsed = arc.sevenzip()
+        entry = _regular(next((e for e in parsed.entries if e.path == path), None), path,
+                         allow_link=True)
+        budget.output(entry.size, repr(path))
+        return sevenzip.iter_member(arc.source, parsed, entry)
 
-        if fmt == detect_mod.RAR:
-            return _extract_rar(arc, path)
+    if fmt == detect_mod.RAR:
+        entry, run = arc.rar_member(path)
+        _regular(entry, path)
+        budget.output(entry.size, repr(path))
+        return rar.iter_member(arc.source, entry, arc.rarinfo(), run)
 
-        if fmt == detect_mod.TAR:
-            return _extract_tar(arc.source, path)
+    if fmt == detect_mod.TAR:
+        entry = _regular(arc.tar_member(path), path)
+        budget.output(entry.size, repr(path))
+        return tarwalk.iter_member(arc.source, entry)
 
-        if fmt == detect_mod.TAR_XZ:
-            index = arc.xz_index or xz.read_index(arc.source)
-            stream = _xz_stream(arc, index, circuits)
-            try:
-                return _extract_tar(stream, path)
-            finally:
-                # Hands the prefetch threads back. Without this the executor lives until
-                # interpreter shutdown, which only became visible once extraction was
-                # allowed more than one circuit.
-                stream.release()
-    except PARSER_ERRORS as exc:
-        raise _misparsed(arc, exc) from exc
-    except KeyError as exc:
-        # zipfile's way of saying "no such member".
-        raise ArchiveError(f"{path!r} not found in archive") from exc
+    if fmt == detect_mod.TAR_XZ:
+        return _tar_xz_member(arc, path, circuits)
 
     if fmt == detect_mod.XZ:
         raise UnsupportedFormat(
@@ -465,57 +531,57 @@ def extract(arc: Archive, path: str, circuits: int = 1) -> bytes:
     raise UnsupportedFormat(_explain(arc))
 
 
-def _extract_tar(stream, path: str) -> bytes:
-    for entry in tarwalk.walk(stream):
-        if entry.path != path:
-            continue
-        if entry.kind != FILE:
-            raise ArchiveError(f"{path!r} is a {entry.kind}, not a regular file")
-        loc = entry.locator or {}
-        stream.seek(loc["offset"])
-        return stream.read(loc["size"])
-    raise ArchiveError(f"{path!r} not found in archive")
-
-
-def _extract_7z(arc: Archive, path: str) -> bytes:
-    parsed = arc.sevenzip()
-    for entry in parsed.entries:
-        if entry.path != path:
-            continue
-        if entry.locator is None:
-            return b""
-        loc = entry.locator
-        folder = parsed.folders[loc["folder"]]
-        packed = arc.source.pread(parsed.base_offset + folder.pack_offset, folder.packed_size)
-        plain = sevenzip.decode_folder(folder, packed)
-        return plain[loc["offset"] : loc["offset"] + loc["size"]]
-    raise ArchiveError(f"{path!r} not found in archive")
-
-
-def _extract_rar(arc: Archive, path: str) -> bytes:
-    entry, run = arc.rar_member(path)
+def _regular(entry: Optional[Entry], path: str, allow_link: bool = False) -> Entry:
+    """The entry, if it has bytes to extract. In zip and 7z a link's bytes are its target."""
     if entry is None:
         raise ArchiveError(f"{path!r} not found in archive")
-    if entry.kind != FILE:
+    if entry.kind != FILE and (entry.kind == DIR or not allow_link):
         raise ArchiveError(f"{path!r} is a {entry.kind}, not a regular file")
-    return rar.extract_member(arc.source, entry, arc.rarinfo(), run)
+    return entry
+
+
+def _tar_xz_member(arc: Archive, path: str, circuits: int) -> Iterator[bytes]:
+    index = arc.xz_index or xz.read_index(arc.source)
+    stream = _xz_stream(arc, index, circuits)
+    try:
+        entry = _regular(next((e for e in tarwalk.walk(stream) if e.path == path), None), path)
+        arc.source.budget.output(entry.size, repr(path))
+        yield from tarwalk.iter_member(stream, entry)
+    finally:
+        # Hands the prefetch threads back. Without this the executor lives until
+        # interpreter shutdown, which only became visible once extraction was allowed
+        # more than one circuit.
+        stream.release()
 
 
 def extraction_cost(arc: Archive, path: str) -> int:
-    """Compressed bytes an extraction would pull down.
+    """Compressed bytes an extraction would pull down, or 0 if that cannot be known yet.
 
-    The formats that need this are the solid ones. 7z is solid by default, so one small
-    file can drag in its entire containing folder; a solid RAR member likewise needs
+    The formats that need this most are the solid ones. 7z is solid by default, so one
+    small file can drag in its entire containing folder; a solid RAR member likewise needs
     every member back to the last one that started a fresh dictionary.
-    """
-    if arc.fmt == detect_mod.RAR:
-        _entry, run = arc.rar_member(path)
-        return sum((e.locator or {}).get("csize", 0) for e in run)
 
-    if arc.fmt != detect_mod.SEVENZIP:
-        return 0
-    parsed = arc.sevenzip()
-    for entry in parsed.entries:
-        if entry.path == path and entry.locator is not None:
-            return parsed.folders[entry.locator["folder"]].packed_size
+    A ``.tar.xz`` in several blocks is the one that cannot say: which blocks the walk
+    crosses is only found out by walking. ``limit_fetch`` holds that one to the limit as
+    it goes.
+    """
+    if isinstance(arc.source, SpooledFile):
+        return 0                            # already here
+    with _parsing(arc):
+        if arc.fmt == detect_mod.RAR:
+            _entry, run = arc.rar_member(path)
+            return sum((e.locator or {}).get("csize", 0) for e in run)
+        if arc.fmt == detect_mod.ZIP:
+            return zipfmt.find(arc.zipfile(), path).compress_size
+        if arc.fmt == detect_mod.TAR:
+            entry = arc.tar_member(path)
+            sparse = (entry.locator or {}).get("sparse") if entry else None
+            return sum(n for _, n in sparse) if sparse else entry.size if entry else 0
+        if arc.fmt == detect_mod.TAR_XZ and arc.xz_index and not arc.xz_index.seekable:
+            return arc.xz_index.compressed_size
+        if arc.fmt == detect_mod.SEVENZIP:
+            parsed = arc.sevenzip()
+            for entry in parsed.entries:
+                if entry.path == path and entry.locator is not None:
+                    return parsed.folders[entry.locator["folder"]].packed_size
     return 0
