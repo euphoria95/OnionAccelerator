@@ -33,7 +33,7 @@ import secrets
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from typing import Optional, Sequence
+from typing import Collection, Optional, Sequence, Union
 from urllib.parse import urlsplit, urlunsplit
 
 import requests
@@ -80,6 +80,13 @@ HEDGE_READ_TIMEOUT = 30
 # How long a caller will wait for any lane to come free before giving up. Every holder is
 # bounded by its own request timeout, so this only fires if something is genuinely wedged.
 LANE_WAIT_TIMEOUT = 600
+
+# A failed endpoint is parked, then let back in: for a second at first, doubling with every
+# failure that follows without a success between them. Parking for good would lose a daemon
+# to one timed-out circuit; not parking at all hands the next range straight back to a
+# daemon that has just refused one.
+PARK_BASE = 1.0
+PARK_MAX = 120.0
 
 _DIRECT = "direct"
 
@@ -198,6 +205,10 @@ class Lane:
     circuit: Circuit
 
 
+# What a caller may ask to avoid: one endpoint, or several by address.
+Exclude = Union[Endpoint, Collection[str], None]
+
+
 class LanePool:
     """Round-robin pool of lanes with OnionAccelerator's failover contract.
 
@@ -205,6 +216,12 @@ class LanePool:
     any lane at all. That last relaxation is deliberate and comes straight from
     ``ProxyPool``: when every endpoint is parked, a stale retry still beats giving up.
     The method therefore never returns ``None``.
+
+    *Failing that* means there is no such lane, not that they are all busy this instant.
+    The difference decides whether one dead daemon is survivable: its lane is the one that
+    is always idle, because it fails in milliseconds while the live ones are streaming, so
+    a pool that settles for whatever is free hands every retry straight back to it. While a
+    better lane exists and is merely busy, ``acquire`` waits for it.
 
     Lanes are interleaved across endpoints (``lane i`` serves ``endpoints[i % E]``) and
     handed out from a shared cursor. That combination is what makes a *sequential* caller
@@ -218,7 +235,8 @@ class LanePool:
     def __init__(self, lanes: Sequence[Lane]):
         self._lanes = list(lanes)
         self._free = set(range(len(self._lanes)))
-        self._dead: set[str] = set()
+        # address -> (parked until, consecutive failures)
+        self._parked: dict[str, tuple[float, int]] = {}
         self._idx = 0
         self._cv = threading.Condition()
         self._taken: dict[int, int] = {i: 0 for i in range(len(self._lanes))}
@@ -226,43 +244,71 @@ class LanePool:
     def __len__(self) -> int:
         return len(self._lanes)
 
-    def _pick(self, constraint: int, exclude: Optional[Endpoint]) -> Optional[Lane]:
+    @staticmethod
+    def _addresses(exclude: Exclude) -> frozenset[str]:
+        if exclude is None:
+            return frozenset()
+        if isinstance(exclude, Endpoint):
+            return frozenset((exclude.address,))
+        return frozenset(exclude)
+
+    def _is_parked(self, address: str) -> bool:
+        parked = self._parked.get(address)
+        return parked is not None and time.monotonic() < parked[0]
+
+    def _suits(self, lane: Lane, constraint: int, exclude: frozenset[str]) -> bool:
+        address = lane.endpoint.address
+        if constraint <= self._NO_EXCLUDE and self._is_parked(address):
+            return False
+        return constraint != self._STRICT or address not in exclude
+
+    def _pick(self, constraint: int, exclude: frozenset[str]) -> Optional[Lane]:
         """One full rotation of the cursor looking for a lane matching ``constraint``."""
         n = len(self._lanes)
         for _ in range(n):
             lane = self._lanes[self._idx % n]
             self._idx += 1
-            if lane.index not in self._free:
+            if lane.index not in self._free or not self._suits(lane, constraint, exclude):
                 continue
-            if constraint <= self._NO_EXCLUDE and lane.endpoint.address in self._dead:
-                continue
-            if constraint == self._STRICT and exclude is not None:
-                if lane.endpoint.address == exclude.address:
-                    continue
             self._free.discard(lane.index)
             self._taken[lane.index] += 1
             return lane
         return None
 
     def acquire(
-        self, exclude: Optional[Endpoint] = None, timeout: float = LANE_WAIT_TIMEOUT
+        self, exclude: Exclude = None, timeout: float = LANE_WAIT_TIMEOUT, patient: bool = False
     ) -> Lane:
+        """Check a lane out, waiting for a good one rather than settling for a bad one.
+
+        ``exclude`` is an endpoint, or a collection of endpoint addresses, to avoid.
+        ``patient`` changes only what happens when every endpoint is parked: wait for the
+        first of them to be let back in, instead of retrying a parked one at once. The
+        download engine asks for that, because it can sit out a site that is restarting.
+        """
+        avoid = self._addresses(exclude)
         deadline = time.monotonic() + timeout
         with self._cv:
             while True:
                 for constraint in (self._STRICT, self._NO_EXCLUDE, self._ANY):
-                    lane = self._pick(constraint, exclude)
+                    if constraint == self._ANY and patient:
+                        break
+                    lane = self._pick(constraint, avoid)
                     if lane is not None:
                         return lane
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not self._cv.wait(remaining):
+                    if any(self._suits(lane, constraint, avoid) for lane in self._lanes):
+                        break       # one exists and is busy: worth waiting for
+                now = time.monotonic()
+                if now >= deadline:
                     raise TransportError(
                         f"no lane became free within {timeout:.0f}s "
                         f"({len(self._lanes)} lane(s), all busy)"
                     )
+                # A release wakes this early; the end of a parking has nobody to announce it.
+                paroles = [until for until, _ in self._parked.values() if until > now]
+                self._cv.wait(max(0.0, min([deadline, *paroles]) - now) + 0.001)
 
     def try_acquire(
-        self, exclude: Optional[Endpoint] = None, strict: bool = False
+        self, exclude: Exclude = None, strict: bool = False
     ) -> Optional[Lane]:
         """Take a lane only if one is sitting idle.
 
@@ -274,10 +320,11 @@ class LanePool:
         second copy of a request down the same daemon races nothing, because the thing it
         is trying to get away from is that daemon's own latency.
         """
+        avoid = self._addresses(exclude)
         with self._cv:
             constraints = (self._STRICT,) if strict else (self._STRICT, self._NO_EXCLUDE)
             for constraint in constraints:
-                lane = self._pick(constraint, exclude)
+                lane = self._pick(constraint, avoid)
                 if lane is not None:
                     return lane
             return None
@@ -285,15 +332,23 @@ class LanePool:
     def release(self, lane: Lane) -> None:
         with self._cv:
             self._free.add(lane.index)
-            self._cv.notify()
+            # All of them, not one: waiters differ in what they will accept, and waking only
+            # one that has to turn this lane down would leave it idle beside one that would not.
+            self._cv.notify_all()
 
     def mark_dead(self, endpoint: Endpoint) -> None:
         with self._cv:
-            self._dead.add(endpoint.address)
+            until, strikes = self._parked.get(endpoint.address, (0.0, 0))
+            now = time.monotonic()
+            if now < until:
+                return      # several lanes on one daemon reporting the same incident
+            self._parked[endpoint.address] = (
+                now + min(PARK_BASE * 2**min(strikes, 16), PARK_MAX), strikes + 1)
 
     def mark_alive(self, endpoint: Endpoint) -> None:
         with self._cv:
-            self._dead.discard(endpoint.address)
+            if self._parked.pop(endpoint.address, None) is not None:
+                self._cv.notify_all()
 
     def counts(self) -> dict[int, int]:
         """How many times each lane has been handed out, for tests and diagnostics."""
@@ -449,7 +504,7 @@ class PooledTransport:
                 self.seconds_transferring += time.monotonic() - self._busy_since
 
     # -- one HTTP request ------------------------------------------------------
-    def _drain(self, response: requests.Response, abort: threading.Event) -> bytes:
+    def _drain(self, response: requests.Response, abort: threading.Event, want: int) -> bytes:
         """Read a body in chunks, publishing what has arrived and watching for an abort.
 
         The chunking is what keeps a progress bar moving through a multi-megabyte block;
@@ -465,6 +520,10 @@ class PooledTransport:
                 chunks.append(chunk)
                 received += len(chunk)
                 self._inflight(len(chunk))
+                if received > want:
+                    # A body with no end, or a compressed one that inflates. Either would
+                    # otherwise be collected here until memory ran out.
+                    raise TransportError(f"the server sent more than the {want} bytes asked for")
             return b"".join(chunks)
         finally:
             self._inflight(-received)
@@ -511,7 +570,7 @@ class PooledTransport:
                 if r.status_code != 206:
                     raise TransportError(f"HTTP {r.status_code} for range {start}-{end}")
                 _validate_content_range(r.headers.get("Content-Range"), start, end)
-                body = self._drain(r, abort)
+                body = self._drain(r, abort, want)
             finally:
                 r.close()
         finally:

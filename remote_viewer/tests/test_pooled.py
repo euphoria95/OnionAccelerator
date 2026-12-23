@@ -81,6 +81,57 @@ def test_acquire_avoids_the_endpoint_that_just_failed():
     assert pool.acquire(exclude=first.endpoint).endpoint is not first.endpoint
 
 
+def _pool(*names):
+    endpoints = [Endpoint(name, None, "ua") for name in names]
+    return LanePool([Lane(i, e, None) for i, e in enumerate(endpoints)]), endpoints
+
+
+def test_a_retry_waits_for_a_busy_live_lane_rather_than_reusing_the_dead_one():
+    """The dead daemon's lane is always the idle one, because it fails in milliseconds."""
+    pool, (a, b) = _pool("a", "b")
+    dead, busy = pool.acquire(), pool.acquire()
+    assert (dead.endpoint, busy.endpoint) == (a, b)
+    pool.mark_dead(a)
+    pool.release(dead)
+    threading.Timer(0.2, pool.release, args=(busy,)).start()
+    started = time.monotonic()
+    assert pool.acquire(exclude=a).endpoint is b
+    assert time.monotonic() - started >= 0.15
+
+
+def test_a_parked_endpoint_is_let_back_in_and_waits_longer_each_time(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("rvtree.transport.pooled.time.monotonic", lambda: now[0])
+    pool, (a, b) = _pool("a", "b")
+    waits = []
+    for _ in range(4):
+        pool.mark_dead(a)
+        pool.mark_dead(a)                   # a second lane reporting the same incident
+        waits.append(pool._parked["a"][0] - now[0])
+        now[0] += waits[-1]
+        assert not pool._is_parked("a")
+    assert waits == [1.0, 2.0, 4.0, 8.0]
+    pool.mark_alive(a)
+    pool.mark_dead(a)
+    assert pool._parked["a"][0] - now[0] == 1.0, "a success starts the count again"
+
+
+def test_a_patient_caller_waits_for_a_parking_to_end():
+    pool, (a,) = _pool("a")
+    pool.mark_dead(a)
+    started = time.monotonic()
+    assert pool.acquire(patient=True).endpoint is a
+    assert 0.8 <= time.monotonic() - started < 3
+
+
+def test_several_endpoints_can_be_excluded_at_once():
+    pool, (a, b, c) = _pool("a", "b", "c")
+    for _ in range(4):
+        lane = pool.acquire(exclude={"a", "b"})
+        assert lane.endpoint is c
+        pool.release(lane)
+
+
 def test_try_acquire_returns_none_when_every_lane_is_busy():
     """The property hedging and splitting lean on to stay opportunistic."""
     pool = LanePool([Lane(0, Endpoint("a", None, "ua"), None)])
@@ -326,7 +377,7 @@ def test_a_dead_endpoint_is_parked_and_the_retry_lands_elsewhere(server):
     t = PooledTransport(endpoints=["127.0.0.1:1", "direct"], retries=3, hedge=1)
     try:
         assert len(t.get_range(f"{server.base}/test.tar", 0, 511)) == 512
-        assert "socks5h://127.0.0.1:1" in t._pool._dead
+        assert "socks5h://127.0.0.1:1" in t._pool._parked
     finally:
         t.close()
 

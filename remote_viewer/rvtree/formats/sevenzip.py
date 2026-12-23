@@ -10,14 +10,18 @@ Reference: ``DOC/7zFormat.txt`` from the p7zip/7-Zip sources.
 
 from __future__ import annotations
 
+import binascii
 import bz2
 import dataclasses
 import logging
 import lzma
 import struct
-import zlib
-from typing import Any, Optional
+from typing import Iterable, Iterator, Optional
 
+from . import bounded
+from .. import budget as budget_mod
+from ..budget import Budget
+from ..errors import ArchiveError, PasswordRequired
 from ..model import DIR, FILE, SYMLINK, Entry
 from ..util import human_bytes
 
@@ -65,16 +69,20 @@ CODEC_AES = b"\x06\xf1\x07\x01"
 FILE_ATTRIBUTE_DIRECTORY = 0x10
 FILE_ATTRIBUTE_UNIX_EXTENSION = 0x8000
 
+# 7-Zip's own ceilings on one folder (NUM_FOLDER_CODERS_MAX and _STREAMS_MAX are 32).
+MAX_CODERS = 32
+MAX_STREAMS = 32
+
 # With the unix extension set, the attribute word's high 16 bits are st_mode.
 S_IFMT = 0xF000
 S_IFLNK = 0xA000
 
 
-class SevenZipError(RuntimeError):
+class SevenZipError(ArchiveError):
     pass
 
 
-class EncryptedHeader(SevenZipError):
+class EncryptedHeader(SevenZipError, PasswordRequired):
     """The archive was made with ``-mhe=on``; even the file names need the password."""
 
 
@@ -92,11 +100,14 @@ class _Reader:
     little-endian bytes follow, and its remaining low bits supply the value's top bits.
     """
 
-    def __init__(self, data: bytes, pos: int = 0):
+    def __init__(self, data: bytes, pos: int = 0, budget: Optional[Budget] = None):
         self.data = data
         self.pos = pos
+        self.budget = budget or Budget()
 
     def byte(self) -> int:
+        if self.pos >= len(self.data):
+            raise SevenZipError("truncated 7z header")
         b = self.data[self.pos]
         self.pos += 1
         return b
@@ -125,8 +136,23 @@ class _Reader:
     def uint64(self) -> int:
         return struct.unpack("<Q", self.bytes(8))[0]
 
+    def count(self, what: str, at_least: float = 1) -> int:
+        """A number of things that follow, each costing ``at_least`` bytes of this header.
+
+        A count is a claim, and the bytes left are the evidence for it. Nothing here may
+        allocate or loop on a count that the rest of the header could not possibly hold.
+        """
+        return self.plausible(self.num(), what, at_least)
+
+    def plausible(self, n: int, what: str, at_least: float = 1) -> int:
+        self.budget.count(n, what)
+        if n * at_least > len(self.data) - self.pos:
+            raise SevenZipError(f"7z header claims {n:,} {what} but has no room for them")
+        return n
+
     def bits(self, count: int) -> list[bool]:
         """Read ``count`` bits, most-significant bit of each byte first."""
+        self.plausible(count, "flags", 1 / 8)
         out: list[bool] = []
         b = 0
         mask = 0
@@ -138,12 +164,16 @@ class _Reader:
             mask >>= 1
         return out
 
-    def bits_all_defined(self, count: int) -> list[bool]:
+    def bits_all_defined(self, count: int, item_size: int) -> list[bool]:
+        """Which of ``count`` values are present; each present one takes ``item_size`` bytes."""
         if self.byte():
+            self.plausible(count, "values", item_size)
             return [True] * count
         return self.bits(count)
 
     def skip_to(self, pos: int) -> None:
+        if pos > len(self.data):
+            raise SevenZipError("truncated 7z header")
         self.pos = pos
 
 
@@ -165,6 +195,8 @@ class Folder:
     substream_sizes: list[int] = dataclasses.field(default_factory=list)
     pack_offset: int = 0
     pack_sizes: list[int] = dataclasses.field(default_factory=list)
+    crc: Optional[int] = None
+    substream_crcs: list[Optional[int]] = dataclasses.field(default_factory=list)
 
     @property
     def output_size(self) -> int:
@@ -186,6 +218,8 @@ class Folder:
 
 def _read_folder(r: _Reader) -> Folder:
     num_coders = r.num()
+    if not 0 < num_coders <= MAX_CODERS:
+        raise SevenZipError(f"a 7z folder cannot have {num_coders} coders")
     coders: list[Coder] = []
     total_in = 0
     total_out = 0
@@ -197,6 +231,8 @@ def _read_folder(r: _Reader) -> Folder:
         if flags & 0x10:  # complex coder
             num_in = r.num()
             num_out = r.num()
+            if num_in > MAX_STREAMS or num_out > MAX_STREAMS:
+                raise SevenZipError("a 7z coder declares too many streams")
         props = b""
         if flags & 0x20:  # has attributes
             props = r.bytes(r.num())
@@ -207,6 +243,8 @@ def _read_folder(r: _Reader) -> Folder:
     bind_pairs = [(r.num(), r.num()) for _ in range(total_out - 1)]
 
     num_packed = total_in - len(bind_pairs)
+    if total_out < 1 or num_packed < 1:
+        raise SevenZipError("a 7z folder whose streams do not add up")
     if num_packed == 1:
         bound_in = {inp for inp, _ in bind_pairs}
         packed = [i for i in range(total_in) if i not in bound_in][:1]
@@ -224,13 +262,13 @@ def _read_streams_info(r: _Reader) -> tuple[list[Folder], int, list[int]]:
     prop = r.byte()
     if prop == kPackInfo:
         pack_pos = r.num()
-        num_pack = r.num()
+        num_pack = r.count("packed streams", 0)
         while True:
             p = r.byte()
             if p == kEnd:
                 break
             if p == kSize:
-                pack_sizes = [r.num() for _ in range(num_pack)]
+                pack_sizes = [r.num() for _ in range(r.plausible(num_pack, "packed streams"))]
             elif p == kCRC:
                 _read_digests(r, num_pack)
             else:
@@ -240,7 +278,7 @@ def _read_streams_info(r: _Reader) -> tuple[list[Folder], int, list[int]]:
     if prop == kUnPackInfo:
         if r.byte() != kFolder:
             raise SevenZipError("expected kFolder in UnPackInfo")
-        num_folders = r.num()
+        num_folders = r.count("folders")
         external = r.byte()
         if external:
             raise SevenZipError("external folder definitions are not supported")
@@ -255,7 +293,8 @@ def _read_streams_info(r: _Reader) -> tuple[list[Folder], int, list[int]]:
             if p == kEnd:
                 break
             if p == kCRC:
-                _read_digests(r, len(folders))
+                for f, crc in zip(folders, _read_digests(r, len(folders))):
+                    f.crc = crc
             else:
                 raise SevenZipError(f"unexpected id 0x{p:02x} in UnPackInfo")
         prop = r.byte()
@@ -285,7 +324,7 @@ def _read_substreams_info(r: _Reader, folders: list[Folder]) -> None:
     prop = r.byte()
     if prop == kNumUnPackStream:
         for f in folders:
-            f.num_unpack_substreams = r.num()
+            f.num_unpack_substreams = r.count("files in one folder", 0)
         prop = r.byte()
 
     for f in folders:
@@ -294,10 +333,12 @@ def _read_substreams_info(r: _Reader, folders: list[Folder]) -> None:
         total = 0
         sizes: list[int] = []
         if prop == kSize:
-            for _ in range(f.num_unpack_substreams - 1):
+            for _ in range(r.plausible(f.num_unpack_substreams - 1, "file sizes")):
                 s = r.num()
                 sizes.append(s)
                 total += s
+        if total > f.output_size:
+            raise SevenZipError("the files in a 7z folder are larger than the folder")
         sizes.append(f.output_size - total)
         f.substream_sizes = sizes
     if prop == kSize:
@@ -305,33 +346,40 @@ def _read_substreams_info(r: _Reader, folders: list[Folder]) -> None:
 
     while prop != kEnd:
         if prop == kCRC:
-            unknown = sum(
-                f.num_unpack_substreams
-                for f in folders
-                if f.num_unpack_substreams != 1
-            )
-            _read_digests(r, unknown or len(folders))
+            # A folder holding one file whose checksum was already given is not repeated here.
+            pending = [f for f in folders if not (f.num_unpack_substreams == 1 and f.crc is not None)]
+            digests = _read_digests(r, sum(f.num_unpack_substreams for f in pending))
+            at = 0
+            for f in pending:
+                f.substream_crcs = digests[at : at + f.num_unpack_substreams]
+                at += f.num_unpack_substreams
         else:
             raise SevenZipError(f"unexpected id 0x{prop:02x} in SubStreamsInfo")
         prop = r.byte()
 
 
 def _read_digests(r: _Reader, count: int) -> list[Optional[int]]:
-    defined = r.bits_all_defined(count)
+    defined = r.bits_all_defined(count, 4)
     return [r.uint32() if d else None for d in defined]
 
 
 # --------------------------------------------------------------------------- decoding
 
 
-def _lzma1_filters(props: bytes) -> list[dict]:
-    if len(props) < 5:
+def _dict_size(declared: int, out_size: int) -> int:
+    """The dictionary to allocate. liblzma reserves the declared size up front, up to 4 GiB,
+    but a match cannot reach further back than the output that exists."""
+    return max(4096, min(declared, max(out_size, bounded.STEP)))
+
+
+def _lzma1_filters(props: bytes, out_size: int) -> list[dict]:
+    if len(props) < 5 or props[0] >= 9 * 5 * 5:
         raise SevenZipError("bad LZMA1 properties")
     p0 = props[0]
     return [
         {
             "id": lzma.FILTER_LZMA1,
-            "dict_size": struct.unpack("<I", props[1:5])[0],
+            "dict_size": _dict_size(struct.unpack("<I", props[1:5])[0], out_size),
             "lc": p0 % 9,
             "lp": (p0 // 9) % 5,
             "pb": p0 // 45,
@@ -339,31 +387,30 @@ def _lzma1_filters(props: bytes) -> list[dict]:
     ]
 
 
-def _lzma2_filters(props: bytes) -> list[dict]:
-    if len(props) != 1:
+def _lzma2_filters(props: bytes, out_size: int) -> list[dict]:
+    if len(props) != 1 or props[0] > 40:
         raise SevenZipError("bad LZMA2 properties")
     p = props[0]
-    return [{"id": lzma.FILTER_LZMA2, "dict_size": (2 | (p & 1)) << ((p >> 1) + 11)}]
+    return [{"id": lzma.FILTER_LZMA2,
+             "dict_size": _dict_size((2 | (p & 1)) << ((p >> 1) + 11), out_size)}]
 
 
-def _decode_coder(coder: Coder, data: bytes, out_size: int) -> bytes:
+def _decompressor(coder: Coder, out_size: int):
     m = coder.method
-    if m == CODEC_COPY:
-        return data[:out_size]
     if m == CODEC_LZMA1:
-        dec = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=_lzma1_filters(coder.props))
-        return dec.decompress(data, max_length=out_size)
+        return lzma.LZMADecompressor(
+            format=lzma.FORMAT_RAW, filters=_lzma1_filters(coder.props, out_size))
     if m == CODEC_LZMA2:
-        dec = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=_lzma2_filters(coder.props))
-        return dec.decompress(data, max_length=out_size)
+        return lzma.LZMADecompressor(
+            format=lzma.FORMAT_RAW, filters=_lzma2_filters(coder.props, out_size))
     if m == CODEC_BZIP2:
-        return bz2.decompress(data)[:out_size]
+        return bz2.BZ2Decompressor()
     if m == CODEC_DEFLATE:
-        return zlib.decompress(data, -15)[:out_size]
+        return bounded.Inflate()
     if m == CODEC_DELTA:
         dist = (coder.props[0] + 1) if coder.props else 1
-        dec = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_DELTA, "dist": dist}])
-        return dec.decompress(data, max_length=out_size)
+        return lzma.LZMADecompressor(
+            format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_DELTA, "dist": dist}])
     if m == CODEC_AES:
         raise EncryptedHeader("archive is encrypted (AES-256); a password is required")
     if m == CODEC_BCJ2:
@@ -371,22 +418,58 @@ def _decode_coder(coder: Coder, data: bytes, out_size: int) -> bytes:
     raise UnsupportedCodec(f"unsupported 7z codec {m.hex()}")
 
 
-def decode_folder(folder: Folder, packed: bytes) -> bytes:
-    """Decode a folder's single chain of coders.
+def _coder(coder: Coder, chunks: Iterable[bytes], out_size: int) -> Iterator[bytes]:
+    if coder.method == CODEC_COPY:
+        return bounded.copy(chunks, out_size, "7z data", SevenZipError)
+    _decompressor(coder, out_size)          # refuse an unsupported codec before any fetch
+    return bounded.decode(chunks, lambda: _decompressor(coder, out_size), out_size,
+                          "7z data", SevenZipError)
 
-    Real archives put a straight-line chain here (optionally a BCJ filter feeding
-    LZMA). Anything with multiple packed inputs, such as BCJ2, is refused explicitly
-    rather than silently mis-decoded.
+
+def iter_folder(folder: Folder, chunks: Iterable[bytes]) -> Iterator[bytes]:
+    """Decode a folder's single chain of coders, yielding plaintext in bounded steps.
+
+    Anything with multiple packed inputs, such as BCJ2, is refused explicitly rather than
+    silently mis-decoded.
     """
     if folder.is_encrypted:
         raise EncryptedHeader("archive is encrypted (AES-256); a password is required")
     if len(folder.packed_indices) > 1:
         raise UnsupportedCodec("multi-stream (e.g. BCJ2) folders are not supported")
-    data = packed
     for i, coder in enumerate(folder.coders):
-        out_size = folder.unpack_sizes[i] if i < len(folder.unpack_sizes) else folder.output_size
-        data = _decode_coder(coder, data, out_size)
-    return data
+        size = folder.unpack_sizes[i] if i < len(folder.unpack_sizes) else folder.output_size
+        chunks = _coder(coder, chunks, size)
+    return iter(chunks)
+
+
+def iter_member(fp, parsed: "SevenZipArchive", entry: Entry) -> Iterator[bytes]:
+    """One member's bytes. Everything before it in its folder is decoded and dropped."""
+    loc = entry.locator
+    if loc is None or not loc["size"]:
+        return
+    folder = parsed.folders[loc["folder"]]
+    packed = budget_mod.pieces(fp, parsed.base_offset + folder.pack_offset, folder.packed_size)
+    skip, left, crc = loc["offset"], loc["size"], 0
+    for plain in iter_folder(folder, packed):
+        if skip >= len(plain):
+            skip -= len(plain)
+            continue
+        plain = plain[skip : skip + left]
+        skip = 0
+        left -= len(plain)
+        crc = binascii.crc32(plain, crc)
+        yield plain
+        if not left:
+            break
+    if left:
+        raise SevenZipError("7z data ends before the size its header declares")
+    if loc.get("crc") is not None and crc != loc["crc"]:
+        raise SevenZipError(f"{entry.path!r} is corrupt (CRC mismatch)")
+
+
+def decode_folder(folder: Folder, packed: bytes) -> bytes:
+    """A whole folder in memory. For headers, whose size the caller has already checked."""
+    return b"".join(iter_folder(folder, [packed]))
 
 
 # --------------------------------------------------------------------------- archive
@@ -412,16 +495,23 @@ def read_archive(fp) -> SevenZipArchive:
     sig = _pread(fp, 0, SIGNATURE_HEADER_SIZE)
     if sig[:6] != SIGNATURE:
         raise SevenZipError("not a 7z archive")
-    next_offset, next_size = struct.unpack("<QQ", sig[12:28])
+    if len(sig) < SIGNATURE_HEADER_SIZE:
+        raise SevenZipError("truncated 7z signature header")
+    budget = budget_mod.of(fp)
+    next_offset, next_size, next_crc = struct.unpack("<QQI", sig[12:32])
     if next_size == 0:
         return SevenZipArchive([], [], SIGNATURE_HEADER_SIZE, SIGNATURE_HEADER_SIZE, False)
 
     base = SIGNATURE_HEADER_SIZE
     log.debug("7z header: %s at offset %d", human_bytes(next_size), base + next_offset)
     blob = _pread(fp, base + next_offset, next_size)
+    if len(blob) != next_size:
+        raise SevenZipError("the 7z header lies past the end of the file (truncated archive?)")
+    if binascii.crc32(blob) != next_crc:
+        raise SevenZipError("corrupt 7z header (CRC mismatch)")
     fetched = SIGNATURE_HEADER_SIZE + next_size
 
-    r = _Reader(blob)
+    r = _Reader(blob, budget=budget)
     prop = r.byte()
     if prop == kEncodedHeader:
         folders, _, _ = _read_streams_info(r)
@@ -434,8 +524,11 @@ def read_archive(fp) -> SevenZipArchive:
             )
         packed = _pread(fp, base + folder.pack_offset, folder.packed_size)
         fetched += len(packed)
+        budget.metadata(max(folder.unpack_sizes, default=0), "the unpacked 7z header")
         blob = decode_folder(folder, packed)
-        r = _Reader(blob)
+        if folder.crc is not None and binascii.crc32(blob) != folder.crc:
+            raise SevenZipError("corrupt 7z header (CRC mismatch after unpacking)")
+        r = _Reader(blob, budget=budget)
         prop = r.byte()
 
     if prop != kHeader:
@@ -475,7 +568,8 @@ def read_archive(fp) -> SevenZipArchive:
 
 
 def _read_files_info(r: _Reader, folders: list[Folder], base: int) -> list[Entry]:
-    num_files = r.num()
+    # A name is at least its two-byte terminator.
+    num_files = r.count("files", 2)
     empty_streams: list[bool] = [False] * num_files
     empty_files: list[bool] = []
     anti: list[bool] = []
@@ -499,17 +593,19 @@ def _read_files_info(r: _Reader, folders: list[Folder], base: int) -> list[Entry
         elif ptype == kName:
             if r.byte():
                 raise SevenZipError("external file names are not supported")
+            if end < r.pos:
+                raise SevenZipError("truncated 7z header")
             raw = r.bytes(end - r.pos)
             names = raw.decode("utf-16-le", "replace").split("\x00")[:num_files]
         elif ptype == kMTime:
-            defined = r.bits_all_defined(num_files)
+            defined = r.bits_all_defined(num_files, 8)
             if r.byte():
                 raise SevenZipError("external timestamps are not supported")
             for i, d in enumerate(defined):
                 if d:
                     mtimes[i] = _filetime_to_unix(r.uint64())
         elif ptype == kWinAttributes:
-            defined = r.bits_all_defined(num_files)
+            defined = r.bits_all_defined(num_files, 4)
             if r.byte():
                 raise SevenZipError("external attributes are not supported")
             for i, d in enumerate(defined):
@@ -534,12 +630,13 @@ def _assemble(
 ) -> list[Entry]:
     """Join the parallel property arrays into entries, assigning substream sizes."""
     # Flatten folder substreams into one ordered list of (folder index, offset, size).
-    stream_locs: list[tuple[int, int, int]] = []
+    stream_locs: list[tuple[int, int, int, Optional[int]]] = []
     for fi, f in enumerate(folders):
         offset = 0
         sizes = f.substream_sizes or ([f.output_size] if f.num_unpack_substreams else [])
-        for s in sizes:
-            stream_locs.append((fi, offset, s))
+        crcs = f.substream_crcs or ([f.crc] if len(sizes) == 1 else [])
+        for si, s in enumerate(sizes):
+            stream_locs.append((fi, offset, s, crcs[si] if si < len(crcs) else None))
             offset += s
 
     entries: list[Entry] = []
@@ -560,8 +657,8 @@ def _assemble(
         else:
             kind = FILE
             if stream_i < len(stream_locs):
-                fi, off, size = stream_locs[stream_i]
-                locator = {"folder": fi, "offset": off, "size": size}
+                fi, off, size, crc = stream_locs[stream_i]
+                locator = {"folder": fi, "offset": off, "size": size, "crc": crc}
             else:
                 size, locator = 0, None
             stream_i += 1
@@ -593,7 +690,4 @@ def _assemble(
 
 
 def _pread(fp, offset: int, length: int) -> bytes:
-    if hasattr(fp, "pread"):
-        return fp.pread(offset, length)
-    fp.seek(offset)
-    return fp.read(length)
+    return budget_mod.pread(fp, offset, length, "the 7z header")

@@ -13,15 +13,20 @@ from __future__ import annotations
 
 import binascii
 import dataclasses
+import errno
+import hashlib
 import io
 import logging
 import lzma
+import os
 import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Iterator, Optional
+from typing import Optional
 
+from .. import budget as budget_mod
 from .. import progress
+from ..errors import ArchiveError
 from ..util import human_bytes
 
 log = logging.getLogger(__name__)
@@ -33,6 +38,16 @@ STREAM_FOOTER_SIZE = 12
 
 # Check size in bytes, indexed by the check-type id in the stream flags.
 CHECK_SIZES = [0, 4, 4, 4, 8, 8, 8, 16, 16, 16, 32, 32, 32, 64, 64, 64]
+
+CHECK_CRC32, CHECK_SHA256 = 0x01, 0x0A
+
+# Trailing padding is legal and free to send, so it is read in windows and not a word at a
+# time: a megabyte of zeros would otherwise be a quarter of a million round trips.
+PADDING_WINDOW = 64 * 1024
+
+# Decoded blocks to keep, in bytes, beyond the one in use. Three blocks of the usual 24 MiB
+# fit; three of the largest an archive may declare must not.
+CACHE_BYTES = 256 * 1024 * 1024
 
 # xz filter id -> python lzma filter constant. Members absent from a given Python
 # build (ARM64/RISC-V arrived later) are simply skipped.
@@ -51,7 +66,7 @@ _FILTER_IDS = {
 _BCJ_IDS = {0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B}
 
 
-class XzError(RuntimeError):
+class XzError(ArchiveError):
     pass
 
 
@@ -81,6 +96,7 @@ class Block:
     uncomp_offset: int  # offset of this block's output in the decoded stream
     uncomp_size: int
     check_size: int
+    check_type: int = 0
 
     @property
     def comp_end(self) -> int:
@@ -139,21 +155,19 @@ def read_index(fp) -> XzIndex:
     if head != XZ_MAGIC:
         raise XzError("not an xz stream")
 
-    blocks: list[Block] = []
+    per_stream: list[list[Block]] = []
+    budget = budget_mod.of(fp)
+    total = 0
     streams = 0
     check_type = 0
     end = size
 
     while end > 0:
-        # Stream padding is zero bytes in multiples of four, between streams.
-        while end >= 4:
-            tail = _pread(fp, end - 4, 4)
-            if tail == b"\x00\x00\x00\x00":
-                end -= 4
-            else:
-                break
+        end = _strip_padding(fp, end)
         if end <= 0:
             break
+        if end < STREAM_HEADER_SIZE + STREAM_FOOTER_SIZE:
+            raise XzError("xz stream footer not found (truncated or not an xz file?)")
 
         footer = _pread(fp, end - STREAM_FOOTER_SIZE, STREAM_FOOTER_SIZE)
         if footer[10:12] != FOOTER_MAGIC:
@@ -190,15 +204,19 @@ def read_index(fp) -> XzIndex:
                     uncomp_offset=uncomp,
                     uncomp_size=uncomp_size,
                     check_size=check_size,
+                    check_type=check_type,
                 )
             )
             comp += _pad4(unpadded)
             uncomp += uncomp_size
 
-        blocks = local + blocks
+        per_stream.append(local)
+        total += len(local)
+        budget.count(total, "xz blocks")
         streams += 1
         end = stream_start
 
+    blocks = [b for local in reversed(per_stream) for b in local]
     # Renumber and re-base uncompressed offsets across the concatenated streams.
     running = 0
     for i, b in enumerate(blocks):
@@ -216,8 +234,25 @@ def read_index(fp) -> XzIndex:
     return index
 
 
+def _strip_padding(fp, end: int) -> int:
+    """Step back over stream padding: zero bytes, in multiples of four."""
+    tail = _pread(fp, end - 4, 4) if end >= 4 else b""
+    if tail != b"\x00\x00\x00\x00":
+        return end                          # the ordinary case costs what it always did
+    while end >= 4:
+        window = min(end, PADDING_WINDOW)
+        blob = _pread(fp, end - window, window)
+        if len(blob) != window:
+            raise XzError("short read in the xz stream padding")
+        kept = len(blob.rstrip(b"\x00"))
+        end -= (window - kept) // 4 * 4
+        if kept:
+            break
+    return end
+
+
 def _parse_index_record(raw: bytes) -> list[tuple[int, int]]:
-    if not raw or raw[0] != 0x00:
+    if len(raw) < 8 or raw[0] != 0x00:
         raise XzError("xz index indicator missing")
     stored = struct.unpack("<I", raw[-4:])[0]
     if binascii.crc32(raw[:-4]) != stored:
@@ -272,7 +307,7 @@ def _filter_spec(fid: int, props: bytes) -> dict:
         raise XzError(f"unsupported xz filter id 0x{fid:02x}")
     const = getattr(lzma, name)
     if fid == 0x21:
-        if len(props) != 1:
+        if len(props) != 1 or props[0] > 40:
             raise XzError("bad LZMA2 properties")
         p = props[0]
         return {"id": const, "dict_size": (2 | (p & 1)) << ((p >> 1) + 11)}
@@ -296,21 +331,51 @@ def decode_block_prefix(raw_prefix: bytes, max_length: int) -> bytes:
     archive happens to be a single-block ``.xz``.
     """
     header_size, filters = parse_block_header(raw_prefix)
+    _fit_dictionary(filters, max_length)
     dec = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=filters)
     return dec.decompress(raw_prefix[header_size:], max_length)
 
 
-def decode_block(raw: bytes, block: Block, max_length: int = -1) -> bytes:
+def _fit_dictionary(filters: list[dict], out_size: int) -> None:
+    """Allocate no more dictionary than the output can refer back into.
+
+    liblzma reserves the declared size up front, and a header may declare 4 GiB.
+    """
+    for spec in filters:
+        if "dict_size" in spec:
+            spec["dict_size"] = max(4096, min(spec["dict_size"], max(out_size, 1024 * 1024)))
+
+
+def decode_block(raw: bytes, block: Block) -> bytes:
     """Decode one block from its raw bytes (header + payload + check).
 
     Uses ``FORMAT_RAW`` with the block's own filter chain. An earlier approach that
     rewrapped each block into a synthetic single-block stream for ``lzma.decompress``
     failed on 25 of 31 blocks; this one decodes every block byte-identically.
+
+    The index says how long the plaintext is. That is enforced both ways: never produce
+    more, and never pass off less as the whole block, because the offsets of everything
+    after it are computed from that number. The caller has checked the number itself.
     """
+    if len(raw) < block.unpadded_size:
+        raise XzError(f"xz block {block.index + 1} is cut short")
     header_size, filters = parse_block_header(raw)
-    payload = raw[header_size : block.unpadded_size - block.check_size]
+    _fit_dictionary(filters, block.uncomp_size)
+    end = block.unpadded_size - block.check_size
     dec = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=filters)
-    out = dec.decompress(payload, max_length if max_length > 0 else -1)
+    out = dec.decompress(raw[header_size:end], block.uncomp_size) if block.uncomp_size else b""
+    if len(out) != block.uncomp_size:
+        raise XzError(f"xz block {block.index + 1} holds {len(out):,} bytes, not the "
+                      f"{block.uncomp_size:,} the index declares")
+    if block.uncomp_size and not dec.eof and (dec.decompress(b"", 1) or not dec.eof):
+        raise XzError(f"xz block {block.index + 1} does not end where the index says")
+    check = raw[end : block.unpadded_size]
+    # CRC64, the default, has no implementation in the standard library, and a Python loop
+    # over every byte would cost more than the transfer. These two are free.
+    if block.check_type == CHECK_CRC32 and struct.pack("<I", binascii.crc32(out)) != check:
+        raise XzError(f"xz block {block.index + 1} is corrupt (CRC32 mismatch)")
+    if block.check_type == CHECK_SHA256 and hashlib.sha256(out).digest() != check:
+        raise XzError(f"xz block {block.index + 1} is corrupt (SHA-256 mismatch)")
     return out
 
 
@@ -334,6 +399,7 @@ class XzBlockFile(io.RawIOBase):
     ):
         super().__init__()
         self.source = source
+        self.budget = budget_mod.of(source)
         self.index = index or read_index(source)
         # Raw compressed blocks already pulled down elsewhere, e.g. by format sniffing,
         # so that identifying the archive does not cost a second fetch of block 0.
@@ -368,7 +434,9 @@ class XzBlockFile(io.RawIOBase):
             new = self.size + offset
         else:
             raise ValueError(f"invalid whence {whence!r}")
-        self._pos = max(0, new)
+        if new < 0:
+            raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+        self._pos = new
         return self._pos
 
     def read(self, n: int = -1) -> bytes:
@@ -377,6 +445,7 @@ class XzBlockFile(io.RawIOBase):
         if n is None or n < 0:
             n = self.size - self._pos
         n = min(n, self.size - self._pos)
+        self.budget.metadata(n, "one header")
         chunks: list[bytes] = []
         remaining = n
         while remaining > 0:
@@ -411,6 +480,8 @@ class XzBlockFile(io.RawIOBase):
             self._touch(block.index)
             return cached
 
+        # Both halves of a block are held whole, so both are held to the limit.
+        self.budget.output(max(block.uncomp_size, block.unpadded_size), "one xz block")
         prefetched = self._take_pending(block)
         started = time.monotonic()
         raw = prefetched if prefetched is not None else self.raw_block(block)
@@ -435,7 +506,9 @@ class XzBlockFile(io.RawIOBase):
     def _store(self, idx: int, plain: bytes) -> None:
         self._cache[idx] = plain
         self._touch(idx)
-        while len(self._order) > self._cache_blocks:
+        while len(self._order) > self._cache_blocks or (
+                len(self._order) > 1
+                and sum(map(len, self._cache.values())) > CACHE_BYTES):
             self._cache.pop(self._order.pop(0), None)
 
     def _touch(self, idx: int) -> None:
@@ -458,6 +531,8 @@ class XzBlockFile(io.RawIOBase):
             if i in self._cache or i in self._pending:
                 continue
             nxt = self.index.blocks[i]
+            if nxt.unpadded_size * self._prefetch > CACHE_BYTES:
+                break           # that many at once would be held in memory together
             self._pending[i] = self._executor.submit(self.raw_block, nxt)
             queued.append(i)
         if queued:
@@ -496,10 +571,7 @@ class XzBlockFile(io.RawIOBase):
 
 
 def _pread(fp, offset: int, length: int) -> bytes:
-    if hasattr(fp, "pread"):
-        return fp.pread(offset, length)
-    fp.seek(offset)
-    return fp.read(length)
+    return budget_mod.pread(fp, offset, length, "the xz index")
 
 
 def _seek_size(fp) -> int:

@@ -209,7 +209,8 @@ def _read_head(response, url: str, effective: str) -> tuple[int, dict[str, str]]
         total = cr.rsplit("/", 1)[-1].strip()
         if not total.isdigit():
             raise TransportError(f"unparseable Content-Range: {cr!r}")
-        response.content
+        # One byte was asked for. Closing the response is what discards anything more.
+        next(response.iter_content(1), b"")
         log.info(
             "%s: %s, ranges honoured, server %s",
             url,
@@ -395,7 +396,7 @@ class Transport:
                     if r.status_code != 206:
                         raise TransportError(f"HTTP {r.status_code} for range {start}-{end}")
                     _validate_content_range(r.headers.get("Content-Range"), start, end)
-                    body = self._drain(r)
+                    body = self._drain(r, want)
                 finally:
                     r.close()
             except RangeNotHonoured:
@@ -444,7 +445,7 @@ class Transport:
 
         raise TransportError(f"range {start}-{end} failed after {self.retries} attempts: {last_error}")
 
-    def _drain(self, response: requests.Response) -> bytes:
+    def _drain(self, response: requests.Response, want: int) -> bytes:
         """Read a body in chunks, publishing what has arrived as it arrives.
 
         ``response.content`` performs the same read in one blocking call. The difference
@@ -458,6 +459,10 @@ class Transport:
                 chunks.append(chunk)
                 received += len(chunk)
                 self._inflight(len(chunk))
+                if received > want:
+                    # A body with no end, or a compressed one that inflates. Either would
+                    # otherwise be collected here until memory ran out.
+                    raise TransportError(f"the server sent more than the {want} bytes asked for")
             return b"".join(chunks)
         finally:
             # Whatever happens next, these bytes stop being "in flight": on success
