@@ -264,6 +264,11 @@ def test_an_instance_that_is_already_running_is_left_alone_by_a_second_up(backen
     assert {n: pid_of(env, n) for n in pids} == pids
 
 
+def stub_reloads(path):
+    with open(path) as fh:
+        return json.load(fh)["reloads"]
+
+
 def test_a_changed_torrc_is_reloaded_in_place_and_a_changed_socks_line_restarts(backend, env):
     base = free_block(1)
     backend.up(count=1, base_port=base, timeout=20, tune="off")
@@ -279,7 +284,12 @@ def test_a_changed_torrc_is_reloaded_in_place_and_a_changed_socks_line_restarts(
     # Same SocksPort line, different tuning lines: SIGHUP, same process.
     backend.up(count=1, base_port=base, timeout=20, tune="onion-aggressive")
     assert pid_of(env, "oa00") == second
-    assert json.load(open(os.path.join(env, "oa00", "data", "stub-state.json")))["reloads"] == 1
+    # The signal is delivered, not answered: give the process a moment to act on it.
+    state = os.path.join(env, "oa00", "data", "stub-state.json")
+    deadline = time.monotonic() + 5
+    while (reloads := stub_reloads(state)) < 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert reloads == 1
 
 
 # ----------------------------------------------------------------- down / destroy
@@ -411,7 +421,7 @@ def test_the_systemd_backend_calls_the_functions_it_always_did(monkeypatch):
 def test_farm_up_through_main_uses_the_process_backend_for_an_ordinary_user(
         env, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(oa, "setup_logging", lambda: None)
+    monkeypatch.setattr(oa, "setup_logging", lambda console=None: None)
     monkeypatch.setattr(oa, "farm_up", lambda *a, **k: pytest.fail("systemd path was taken"))
     base = free_block(2)
     oa.main(["--farm", "up", "--count", "2", "--base-port", str(base),
@@ -448,7 +458,7 @@ def test_farm_run_stays_up_until_signalled_then_shuts_down_cleanly(env, tmp_path
 
 def test_run_is_not_available_for_the_systemd_backend(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(oa, "setup_logging", lambda: None)
+    monkeypatch.setattr(oa, "setup_logging", lambda console=None: None)
     with pytest.raises(SystemExit) as excinfo:
         oa.main(["--farm", "run", "--farm-backend", "systemd"])
     assert excinfo.value.code == 2

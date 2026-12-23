@@ -25,7 +25,9 @@ the approval is the last step.
 - [ ] Every PR for the release is merged and **CI is green on `main`**.
 - [ ] **The security audit's High findings are fixed.** They are the reason not to publish
       yet: a published version is a version people run. (See the maintainer's audit notes.)
-- [ ] `docker build .` succeeds. The image is built by nothing in CI.
+- [ ] The Docker image brings a farm up: `docker build -t oa . && docker run --rm -e OA_COUNT=2 oa`
+      reaches `2/2 instance(s) bootstrapped`. CI builds the image and starts the program in
+      it, but does not connect to Tor.
 - [ ] `tests/test_farm_real_tor.py` and `bench/onion.py` have been run once against real Tor
       (`pytest -m network`); everything else is tested against a stub, and these are not.
 - [ ] On a quiet machine, `python -m bench --check` passes. If the numbers moved for a reason

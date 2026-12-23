@@ -29,7 +29,11 @@ RUN pip install --no-cache-dir .
 # state directory is a smaller thing to get wrong.
 RUN useradd --create-home --uid 10001 oa
 USER oa
+# Every mode writes logs/ under the current directory, so it has to be one this user owns.
+WORKDIR /home/oa
 ENV OA_COUNT=8 OA_BASE_PORT=5000
+# Made here, by this user: a volume mounted where nothing exists belongs to root.
+RUN mkdir -p -m 700 /home/oa/.local/state/onionaccelerator
 VOLUME ["/home/oa/.local/state/onionaccelerator"]
 
 # exec form through sh -c only so the two settings expand; `exec` keeps onionaccelerator as

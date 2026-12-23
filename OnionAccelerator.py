@@ -86,7 +86,12 @@ def generate_job_id():
     return f"{ts}_{rnd}"
 
 
-def setup_logging():
+def setup_logging(console=None):
+    """Log to a file and to `console` (stdout by default).
+
+    The modes whose stdout is their result, tree and index, pass stderr: `-f ndjson`,
+    `--format json` and an extracted member are read by another program or saved to a file.
+    """
     global JOB_ID
     JOB_ID = generate_job_id()
     logger.setLevel(logging.DEBUG)
@@ -98,7 +103,7 @@ def setup_logging():
     fh.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
     logger.addHandler(fh)
 
-    ch = logging.StreamHandler(sys.stdout)
+    ch = logging.StreamHandler(console or sys.stdout)
     ch.setLevel(logging.INFO)
     ch.setFormatter(logging.Formatter('[%(levelname)s] %(message)s'))
     logger.addHandler(ch)
@@ -469,6 +474,30 @@ def resolve_tree_endpoints(args, urls):
     return []
 
 
+def _tree_transport_options(rv_args):
+    """The connection flags among rvtree's arguments.
+
+    rvtree reads them when it builds its own transport. Here it is handed one, so whatever
+    is not picked up at this point is accepted and does nothing.
+    """
+    p = argparse.ArgumentParser(add_help=False, allow_abbrev=False, usage=argparse.SUPPRESS)
+    p.add_argument("--hedge", type=int, default=TREE_HEDGE)
+    p.add_argument("--circuits-per-endpoint", type=int, default=TREE_CIRCUITS_PER_ENDPOINT)
+    p.add_argument("--timeout", type=int, default=REQUEST_TIMEOUT * 6)
+    p.add_argument("--retries", type=int)
+    p.add_argument("--user-agents")
+    p.add_argument("--verify-tls", action="store_true")
+    p.add_argument("--ca-bundle")
+    for replaced in ("--proxy", "--endpoints", "--endpoint-file", "--circuits"):
+        p.add_argument(replaced)
+    options = p.parse_known_args(rv_args)[0]
+    for name in ("proxy", "endpoints", "endpoint_file", "circuits"):
+        if getattr(options, name) is not None:
+            logger.warning(f"--{name.replace('_', '-')} has no effect under --mode tree, which "
+                           f"uses the farm (see --base-port, --count and --external).")
+    return options
+
+
 def tree_mode(rv_args, proxies, retries=DEFAULT_RETRIES, sink=None):
     """Run one rvtree invocation over the resolved endpoints. Returns rvtree's exit code.
 
@@ -488,15 +517,18 @@ def tree_mode(rv_args, proxies, retries=DEFAULT_RETRIES, sink=None):
         os.makedirs(LOGS_DIR, exist_ok=True)
         rv_args += ["--log-file", os.path.join(LOGS_DIR, f"rvtree_{JOB_ID}.log")]
 
+    options = _tree_transport_options(rv_args)
     try:
         transport = PooledTransport(
             endpoints=proxies,
-            circuits_per_endpoint=TREE_CIRCUITS_PER_ENDPOINT,
-            user_agents=load_user_agents(),
-            timeout=(REQUEST_TIMEOUT, REQUEST_TIMEOUT * 6),
-            retries=retries,
-            verify=False,          # onion services are their own authentication
-            hedge=TREE_HEDGE,
+            circuits_per_endpoint=options.circuits_per_endpoint,
+            user_agents=load_user_agents(options.user_agents) if options.user_agents
+            else load_user_agents(),
+            timeout=(REQUEST_TIMEOUT, options.timeout),
+            retries=retries if options.retries is None else options.retries,
+            # Off unless asked for: onion services are their own authentication.
+            verify=options.ca_bundle or options.verify_tls,
+            hedge=options.hedge,
         )
     except Exception as e:
         logger.error(f"Could not build the pooled transport: {e}")
@@ -566,9 +598,16 @@ class IndexHooks:
                                    **{**self.engine_options, **options})
 
     def extract(self, archive_url, member, dest, max_fetch_mib):
-        code = tree_mode(["extract", archive_url, member, "-o", dest,
+        # `extract` does not replace a file unless forced, and forcing it would lift the
+        # limit too. Fetching again (--again) is meant to replace: do that part here.
+        fresh = dest + ".new"
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(fresh)
+        code = tree_mode(["extract", archive_url, member, "-o", fresh,
                           "--max-fetch", str(max_fetch_mib)],
                          self._endpoints([archive_url]), retries=self.args.retries)
+        if code == 0:
+            os.replace(fresh, dest)
         return code == 0
 
 
@@ -1374,7 +1413,7 @@ def main(argv=None):
     # timestamped log file for a run that never happens. Nothing below logs before it.
     args, rv_args = parser.parse_known_args(argv)
 
-    setup_logging()
+    setup_logging(sys.stderr if args.mode in ("tree", "index") else None)
     logger.info(f"Starting OnionAccelerator with job_id={JOB_ID}")
 
     # argparse only consumes '--' when it has positionals to feed; this parser has none,

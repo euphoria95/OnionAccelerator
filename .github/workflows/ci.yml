@@ -107,3 +107,15 @@ jobs:
           "$RUNNER_TEMP/venv/bin/onionaccelerator" --list-profiles > profiles.txt
           test -s profiles.txt
           "$RUNNER_TEMP/venv/bin/python" -c "import rvtree.cli, rvtree.transport, eventstream, crawler, oacore"
+
+  docker:
+    # The image runs as its own user, so what breaks it is a path that user cannot write.
+    # No connection to Tor: `--farm status` writes logs/ and stops.
+    needs: lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t oa .
+      - run: >
+          docker run --rm --entrypoint sh oa -ec
+          'onionaccelerator --farm status; tor --version; touch ~/.local/state/onionaccelerator/x'
