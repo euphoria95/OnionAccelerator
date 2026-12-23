@@ -113,6 +113,26 @@ def test_a_download_matches_the_source_and_leaves_only_the_file_and_its_record(
     assert sum(lane["pieces"] for lane in record["lanes"]) == 13
 
 
+def test_two_files_with_one_local_name_are_never_mixed(tmp_path):
+    """Only one of them survives, but it must be one of them, whole, with its own record."""
+    sources = {"v1/same.bin": PatternSource(12 * PIECE, seed=1),
+               "v2/same.bin": PatternSource(12 * PIECE, seed=2)}
+    with FaultServer(sources) as server:
+        for round_ in range(8):
+            out = tmp_path / str(round_) / "same.bin"
+            downloader = engine.Downloader([None] * 4, config=cfg(), user_agents=["test-agent"])
+            try:
+                results = downloader.download_many(
+                    [(server.url(name), str(out)) for name in sources], file_workers=2)
+            finally:
+                downloader.close()
+            assert [r.reason for r in results if not r.ok] == []
+            record = json.loads((tmp_path / str(round_) / "same.bin.oa.json").read_text())
+            named = next(s for name, s in sources.items() if record["url"].endswith(name))
+            assert sha(out) == record["sha256"] == named.sha256()
+            assert side_files(out) == ["same.bin", "same.bin.oa.json"]
+
+
 def test_every_piece_is_a_ranged_request_carrying_if_range(tmp_path, server):
     fetch(server, tmp_path / "got.bin")
     ranged = server.ranged()
