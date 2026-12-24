@@ -8,6 +8,8 @@ migrates its own schema forward and refuses a file written by a newer version.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-25
+
 The first release, and the first in Rust. Everything below is new relative to the project as it
 stood before it had a version.
 
@@ -90,4 +92,5 @@ stood before it had a version.
 - **The Docker image starts.** Its user could write neither `logs/` nor the farm's state
   directory, so the container exited at once.
 
-[Unreleased]: https://github.com/euphoria95/OnionAccelerator/commits/main
+[Unreleased]: https://github.com/euphoria95/OnionAccelerator/compare/v0.1.0...main
+[0.1.0]: https://github.com/euphoria95/OnionAccelerator/releases/tag/v0.1.0
