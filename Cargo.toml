@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = ["crates/crawler", "crates/eventstream", "crates/index", "crates/onion-accelerator", "crates/pycompat", "crates/rvtree", "crates/test-support"]
+exclude = ["vendor"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.93"
+license = "MIT"
+repository = "https://github.com/euphoria95/OnionAccelerator"
+
+[workspace.dependencies]
+brotli-decompressor = "4.0"
+bzip2 = "0.5"
+clap = { version = "4.5", features = ["derive", "wrap_help"] }
+crc32fast = "1.4"
+fancy-regex = "0.14"
+ctrlc = "3.4"
+flate2 = "1.0"
+libc = "0.2"
+liblzma = "0.4"
+log = { version = "0.4", features = ["std"] }
+percent-encoding = "2.3"
+rand = "0.8"
+ruzstd = "0.7"
+regex = "1.11"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+tempfile = "3.10"
+terminal_size = "0.4"
+ureq = { version = "2.12", default-features = false, features = ["tls", "socks-proxy", "cookies"] }
+url = "2.5"
+webpki-roots = "0.26"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+# ureq 2.12.1 never reuses a proxied connection: it returns streams to the pool under a
+# key without the proxy and looks them up with it. Over Tor that costs a fresh SOCKS
+# connect + circuit stream per request. The vendored copy carries a one-line fix to the
+# key (see vendor/ureq/PATCHED.md); drop it when upstream ureq 2.x has the fix.
+[patch.crates-io]
+ureq = { path = "vendor/ureq" }
+# socks 0.3.4 drops the reply code of a refusal it has no name for, which is every one
+# of tor's ExtendedErrors replies (see vendor/socks/PATCHED.md).
+socks = { path = "vendor/socks" }

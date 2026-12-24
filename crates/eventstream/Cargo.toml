@@ -1,0 +1,16 @@
+[package]
+name = "eventstream"
+version = "0.1.0"
+description = "A run's findings as a live NDJSON/SSE stream over loopback HTTP"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fancy-regex.workspace = true
+log.workspace = true
+pycompat = { path = "../pycompat" }
+rvtree = { path = "../rvtree" }
+serde_json.workspace = true

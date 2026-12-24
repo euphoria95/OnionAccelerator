@@ -1,0 +1,30 @@
+[package]
+name = "crawler"
+version = "0.1.0"
+description = "Recursive open-directory crawling over a pool of isolated Tor circuits, read through listing templates"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ego-tree = "0.9"
+encoding_rs = "0.8"
+fancy-regex.workspace = true
+flate2.workspace = true
+html5ever = "0.29"
+log.workspace = true
+pycompat = { path = "../pycompat" }
+rand.workspace = true
+roxmltree = "0.20"
+rvtree = { path = "../rvtree" }
+ruzstd.workspace = true
+scraper = "0.21"
+serde_json.workspace = true
+sha1 = "0.10"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile.workspace = true
+test-support = { path = "../test-support" }

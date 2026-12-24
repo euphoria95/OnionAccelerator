@@ -1,0 +1,2588 @@
+{
+ "split": [
+  {
+   "url": "http://example.onion/a/b/c.txt",
+   "ok": {
+    "parts": [
+     "http",
+     "example.onion",
+     "/a/b/c.txt",
+     "",
+     ""
+    ],
+    "hostname": "example.onion",
+    "username": null,
+    "password": null,
+    "geturl": "http://example.onion/a/b/c.txt",
+    "port": null,
+    "parse_path": "/a/b/c.txt",
+    "params": ""
+   }
+  },
+  {
+   "url": "HTTP://Example.ONION:8080/A?q=1#f",
+   "ok": {
+    "parts": [
+     "http",
+     "Example.ONION:8080",
+     "/A",
+     "q=1",
+     "f"
+    ],
+    "hostname": "example.onion",
+    "username": null,
+    "password": null,
+    "geturl": "http://Example.ONION:8080/A?q=1#f",
+    "port": 8080,
+    "parse_path": "/A",
+    "params": ""
+   }
+  },
+  {
+   "url": "//host/p",
+   "ok": {
+    "parts": [
+     "",
+     "host",
+     "/p",
+     "",
+     ""
+    ],
+    "hostname": "host",
+    "username": null,
+    "password": null,
+    "geturl": "//host/p",
+    "port": null,
+    "parse_path": "/p",
+    "params": ""
+   }
+  },
+  {
+   "url": "/abs/path?x=1",
+   "ok": {
+    "parts": [
+     "",
+     "",
+     "/abs/path",
+     "x=1",
+     ""
+    ],
+    "hostname": null,
+    "username": null,
+    "password": null,
+    "geturl": "/abs/path?x=1",
+    "port": null,
+    "parse_path": "/abs/path",
+    "params": ""
+   }
+  },
+  {
+   "url": "rel/path",
+   "ok": {
+    "parts": [
+     "",
+     "",
+     "rel/path",
+     "",
+     ""
+    ],
+    "hostname": null,
+    "username": null,
+    "password": null,
+    "geturl": "rel/path",
+    "port": null,
+    "parse_path": "rel/path",
+    "params": ""
+   }
+  },
+  {
+   "url": "",
+   "ok": {
+    "parts": [
+     "",
+     "",
+     "",
+     "",
+     ""
+    ],
+    "hostname": null,
+    "username": null,
+    "password": null,
+    "geturl": "",
+    "port": null,
+    "parse_path": "",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://h",
+   "ok": {
+    "parts": [
+     "http",
+     "h",
+     "",
+     "",
+     ""
+    ],
+    "hostname": "h",
+    "username": null,
+    "password": null,
+    "geturl": "http://h",
+    "port": null,
+    "parse_path": "",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://h/",
+   "ok": {
+    "parts": [
+     "http",
+     "h",
+     "/",
+     "",
+     ""
+    ],
+    "hostname": "h",
+    "username": null,
+    "password": null,
+    "geturl": "http://h/",
+    "port": null,
+    "parse_path": "/",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://h?q",
+   "ok": {
+    "parts": [
+     "http",
+     "h",
+     "",
+     "q",
+     ""
+    ],
+    "hostname": "h",
+    "username": null,
+    "password": null,
+    "geturl": "http://h?q",
+    "port": null,
+    "parse_path": "",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://h#f",
+   "ok": {
+    "parts": [
+     "http",
+     "h",
+     "",
+     "",
+     "f"
+    ],
+    "hostname": "h",
+    "username": null,
+    "password": null,
+    "geturl": "http://h#f",
+    "port": null,
+    "parse_path": "",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://u:p@h:1/x",
+   "ok": {
+    "parts": [
+     "http",
+     "u:p@h:1",
+     "/x",
+     "",
+     ""
+    ],
+    "hostname": "h",
+    "username": "u",
+    "password": "p",
+    "geturl": "http://u:p@h:1/x",
+    "port": 1,
+    "parse_path": "/x",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://u@h/",
+   "ok": {
+    "parts": [
+     "http",
+     "u@h",
+     "/",
+     "",
+     ""
+    ],
+    "hostname": "h",
+    "username": "u",
+    "password": null,
+    "geturl": "http://u@h/",
+    "port": null,
+    "parse_path": "/",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://[::1]:8080/x",
+   "ok": {
+    "parts": [
+     "http",
+     "[::1]:8080",
+     "/x",
+     "",
+     ""
+    ],
+    "hostname": "::1",
+    "username": null,
+    "password": null,
+    "geturl": "http://[::1]:8080/x",
+    "port": 8080,
+    "parse_path": "/x",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://[fe80::1%eth0]/",
+   "ok": {
+    "parts": [
+     "http",
+     "[fe80::1%eth0]",
+     "/",
+     "",
+     ""
+    ],
+    "hostname": "fe80::1%eth0",
+    "username": null,
+    "password": null,
+    "geturl": "http://[fe80::1%eth0]/",
+    "port": null,
+    "parse_path": "/",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://[::1",
+   "err": "Invalid IPv6 URL"
+  },
+  {
+   "url": "http://::1]/",
+   "err": "Invalid IPv6 URL"
+  },
+  {
+   "url": "http://[127.0.0.1]/",
+   "err": "An IPv4 address cannot be in brackets"
+  },
+  {
+   "url": "http://[v1.fe]/",
+   "ok": {
+    "parts": [
+     "http",
+     "[v1.fe]",
+     "/",
+     "",
+     ""
+    ],
+    "hostname": "v1.fe",
+    "username": null,
+    "password": null,
+    "geturl": "http://[v1.fe]/",
+    "port": null,
+    "parse_path": "/",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://[vz.x]/",
+   "err": "IPvFuture address is invalid"
+  },
+  {
+   "url": "  http://h/lead",
+   "ok": {
+    "parts": [
+     "http",
+     "h",
+     "/lead",
+     "",
+     ""
+    ],
+    "hostname": "h",
+    "username": null,
+    "password": null,
+    "geturl": "http://h/lead",
+    "port": null,
+    "parse_path": "/lead",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://h/t\tab\nnl\r",
+   "ok": {
+    "parts": [
+     "http",
+     "h",
+     "/tabnl",
+     "",
+     ""
+    ],
+    "hostname": "h",
+    "username": null,
+    "password": null,
+    "geturl": "http://h/tabnl",
+    "port": null,
+    "parse_path": "/tabnl",
+    "params": ""
+   }
+  },
+  {
+   "url": "mailto:a@b",
+   "ok": {
+    "parts": [
+     "mailto",
+     "",
+     "a@b",
+     "",
+     ""
+    ],
+    "hostname": null,
+    "username": null,
+    "password": null,
+    "geturl": "mailto:a@b",
+    "port": null,
+    "parse_path": "a@b",
+    "params": ""
+   }
+  },
+  {
+   "url": "a:b",
+   "ok": {
+    "parts": [
+     "a",
+     "",
+     "b",
+     "",
+     ""
+    ],
+    "hostname": null,
+    "username": null,
+    "password": null,
+    "geturl": "a:b",
+    "port": null,
+    "parse_path": "b",
+    "params": ""
+   }
+  },
+  {
+   "url": "1http://x",
+   "ok": {
+    "parts": [
+     "",
+     "",
+     "1http://x",
+     "",
+     ""
+    ],
+    "hostname": null,
+    "username": null,
+    "password": null,
+    "geturl": "1http://x",
+    "port": null,
+    "parse_path": "1http://x",
+    "params": ""
+   }
+  },
+  {
+   "url": "http:x",
+   "ok": {
+    "parts": [
+     "http",
+     "",
+     "x",
+     "",
+     ""
+    ],
+    "hostname": null,
+    "username": null,
+    "password": null,
+    "geturl": "http:x",
+    "port": null,
+    "parse_path": "x",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://h/%7Euser/%2F",
+   "ok": {
+    "parts": [
+     "http",
+     "h",
+     "/%7Euser/%2F",
+     "",
+     ""
+    ],
+    "hostname": "h",
+    "username": null,
+    "password": null,
+    "geturl": "http://h/%7Euser/%2F",
+    "port": null,
+    "parse_path": "/%7Euser/%2F",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://h/;p?q",
+   "ok": {
+    "parts": [
+     "http",
+     "h",
+     "/;p",
+     "q",
+     ""
+    ],
+    "hostname": "h",
+    "username": null,
+    "password": null,
+    "geturl": "http://h/;p?q",
+    "port": null,
+    "parse_path": "/",
+    "params": "p"
+   }
+  },
+  {
+   "url": "http://h/a;b/c;d",
+   "ok": {
+    "parts": [
+     "http",
+     "h",
+     "/a;b/c;d",
+     "",
+     ""
+    ],
+    "hostname": "h",
+    "username": null,
+    "password": null,
+    "geturl": "http://h/a;b/c;d",
+    "port": null,
+    "parse_path": "/a;b/c",
+    "params": "d"
+   }
+  },
+  {
+   "url": "/events;x?y=1",
+   "ok": {
+    "parts": [
+     "",
+     "",
+     "/events;x",
+     "y=1",
+     ""
+    ],
+    "hostname": null,
+    "username": null,
+    "password": null,
+    "geturl": "/events;x?y=1",
+    "port": null,
+    "parse_path": "/events",
+    "params": "x"
+   }
+  },
+  {
+   "url": "http://h:/x",
+   "ok": {
+    "parts": [
+     "http",
+     "h:",
+     "/x",
+     "",
+     ""
+    ],
+    "hostname": "h",
+    "username": null,
+    "password": null,
+    "geturl": "http://h:/x",
+    "port": null,
+    "parse_path": "/x",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://h:abc/",
+   "ok": {
+    "parts": [
+     "http",
+     "h:abc",
+     "/",
+     "",
+     ""
+    ],
+    "hostname": "h",
+    "username": null,
+    "password": null,
+    "geturl": "http://h:abc/",
+    "port_err": "Port could not be cast to integer value as 'abc'",
+    "parse_path": "/",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://h:99999/",
+   "ok": {
+    "parts": [
+     "http",
+     "h:99999",
+     "/",
+     "",
+     ""
+    ],
+    "hostname": "h",
+    "username": null,
+    "password": null,
+    "geturl": "http://h:99999/",
+    "port_err": "Port out of range 0-65535",
+    "parse_path": "/",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://É.onion/é",
+   "ok": {
+    "parts": [
+     "http",
+     "É.onion",
+     "/é",
+     "",
+     ""
+    ],
+    "hostname": "é.onion",
+    "username": null,
+    "password": null,
+    "geturl": "http://É.onion/é",
+    "port": null,
+    "parse_path": "/é",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://h/a#b#c",
+   "ok": {
+    "parts": [
+     "http",
+     "h",
+     "/a",
+     "",
+     "b#c"
+    ],
+    "hostname": "h",
+    "username": null,
+    "password": null,
+    "geturl": "http://h/a#b#c",
+    "port": null,
+    "parse_path": "/a",
+    "params": ""
+   }
+  },
+  {
+   "url": "http://h/a?b?c",
+   "ok": {
+    "parts": [
+     "http",
+     "h",
+     "/a",
+     "b?c",
+     ""
+    ],
+    "hostname": "h",
+    "username": null,
+    "password": null,
+    "geturl": "http://h/a?b?c",
+    "port": null,
+    "parse_path": "/a",
+    "params": ""
+   }
+  },
+  {
+   "url": "file:///etc/passwd",
+   "ok": {
+    "parts": [
+     "file",
+     "",
+     "/etc/passwd",
+     "",
+     ""
+    ],
+    "hostname": null,
+    "username": null,
+    "password": null,
+    "geturl": "file:///etc/passwd",
+    "port": null,
+    "parse_path": "/etc/passwd",
+    "params": ""
+   }
+  },
+  {
+   "url": "s3://bucket/key",
+   "ok": {
+    "parts": [
+     "s3",
+     "bucket",
+     "/key",
+     "",
+     ""
+    ],
+    "hostname": "bucket",
+    "username": null,
+    "password": null,
+    "geturl": "s3://bucket/key",
+    "port": null,
+    "parse_path": "/key",
+    "params": ""
+   }
+  }
+ ],
+ "join": [
+  {
+   "base": "http://h/a/b/c",
+   "ref": "d",
+   "ok": "http://h/a/b/d"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "./d",
+   "ok": "http://h/a/b/d"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "../d",
+   "ok": "http://h/a/d"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "../../../d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "/d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "//other/d",
+   "ok": "http://other/d"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "?q2",
+   "ok": "http://h/a/b/c?q2"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "#f2",
+   "ok": "http://h/a/b/c#f2"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "",
+   "ok": "http://h/a/b/c"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": ".",
+   "ok": "http://h/a/b/"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "..",
+   "ok": "http://h/a/"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "d/",
+   "ok": "http://h/a/b/d/"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "d/./e/../f",
+   "ok": "http://h/a/b/d/f"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "http://x/y",
+   "ok": "http://x/y"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "https:rel",
+   "ok": "https:rel"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "http:rel",
+   "ok": "http://h/a/b/rel"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "mailto:x",
+   "ok": "mailto:x"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "a//b",
+   "ok": "http://h/a/b/a/b"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "./",
+   "ok": "http://h/a/b/"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "../",
+   "ok": "http://h/a/"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "?",
+   "ok": "http://h/a/b/c?"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "#",
+   "ok": "http://h/a/b/c#"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "d?x#y",
+   "ok": "http://h/a/b/d?x#y"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "%2e%2e/d",
+   "ok": "http://h/a/b/%2e%2e/d"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "  d",
+   "ok": "http://h/a/b/d"
+  },
+  {
+   "base": "http://h/a/b/c",
+   "ref": "javascript:alert(1)",
+   "ok": "javascript:alert(1)"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "d",
+   "ok": "http://h/a/b/d"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "./d",
+   "ok": "http://h/a/b/d"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "../d",
+   "ok": "http://h/a/d"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "../../../d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "/d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "//other/d",
+   "ok": "http://other/d"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "?q2",
+   "ok": "http://h/a/b/?q2"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "#f2",
+   "ok": "http://h/a/b/#f2"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "",
+   "ok": "http://h/a/b/"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": ".",
+   "ok": "http://h/a/b/"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "..",
+   "ok": "http://h/a/"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "d/",
+   "ok": "http://h/a/b/d/"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "d/./e/../f",
+   "ok": "http://h/a/b/d/f"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "http://x/y",
+   "ok": "http://x/y"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "https:rel",
+   "ok": "https:rel"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "http:rel",
+   "ok": "http://h/a/b/rel"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "mailto:x",
+   "ok": "mailto:x"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "a//b",
+   "ok": "http://h/a/b/a/b"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "./",
+   "ok": "http://h/a/b/"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "../",
+   "ok": "http://h/a/"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "?",
+   "ok": "http://h/a/b/?"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "#",
+   "ok": "http://h/a/b/#"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "d?x#y",
+   "ok": "http://h/a/b/d?x#y"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "%2e%2e/d",
+   "ok": "http://h/a/b/%2e%2e/d"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "  d",
+   "ok": "http://h/a/b/d"
+  },
+  {
+   "base": "http://h/a/b/",
+   "ref": "javascript:alert(1)",
+   "ok": "javascript:alert(1)"
+  },
+  {
+   "base": "http://h",
+   "ref": "d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h",
+   "ref": "./d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h",
+   "ref": "../d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h",
+   "ref": "../../../d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h",
+   "ref": "/d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h",
+   "ref": "//other/d",
+   "ok": "http://other/d"
+  },
+  {
+   "base": "http://h",
+   "ref": "?q2",
+   "ok": "http://h?q2"
+  },
+  {
+   "base": "http://h",
+   "ref": "#f2",
+   "ok": "http://h#f2"
+  },
+  {
+   "base": "http://h",
+   "ref": "",
+   "ok": "http://h"
+  },
+  {
+   "base": "http://h",
+   "ref": ".",
+   "ok": "http://h/"
+  },
+  {
+   "base": "http://h",
+   "ref": "..",
+   "ok": "http://h/"
+  },
+  {
+   "base": "http://h",
+   "ref": "d/",
+   "ok": "http://h/d/"
+  },
+  {
+   "base": "http://h",
+   "ref": "d/./e/../f",
+   "ok": "http://h/d/f"
+  },
+  {
+   "base": "http://h",
+   "ref": "http://x/y",
+   "ok": "http://x/y"
+  },
+  {
+   "base": "http://h",
+   "ref": "https:rel",
+   "ok": "https:rel"
+  },
+  {
+   "base": "http://h",
+   "ref": "http:rel",
+   "ok": "http://h/rel"
+  },
+  {
+   "base": "http://h",
+   "ref": "mailto:x",
+   "ok": "mailto:x"
+  },
+  {
+   "base": "http://h",
+   "ref": "a//b",
+   "ok": "http://h/a/b"
+  },
+  {
+   "base": "http://h",
+   "ref": "./",
+   "ok": "http://h/"
+  },
+  {
+   "base": "http://h",
+   "ref": "../",
+   "ok": "http://h/"
+  },
+  {
+   "base": "http://h",
+   "ref": "?",
+   "ok": "http://h?"
+  },
+  {
+   "base": "http://h",
+   "ref": "#",
+   "ok": "http://h#"
+  },
+  {
+   "base": "http://h",
+   "ref": "d?x#y",
+   "ok": "http://h/d?x#y"
+  },
+  {
+   "base": "http://h",
+   "ref": "%2e%2e/d",
+   "ok": "http://h/%2e%2e/d"
+  },
+  {
+   "base": "http://h",
+   "ref": "  d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h",
+   "ref": "javascript:alert(1)",
+   "ok": "javascript:alert(1)"
+  },
+  {
+   "base": "http://h/",
+   "ref": "d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h/",
+   "ref": "./d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h/",
+   "ref": "../d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h/",
+   "ref": "../../../d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h/",
+   "ref": "/d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h/",
+   "ref": "//other/d",
+   "ok": "http://other/d"
+  },
+  {
+   "base": "http://h/",
+   "ref": "?q2",
+   "ok": "http://h/?q2"
+  },
+  {
+   "base": "http://h/",
+   "ref": "#f2",
+   "ok": "http://h/#f2"
+  },
+  {
+   "base": "http://h/",
+   "ref": "",
+   "ok": "http://h/"
+  },
+  {
+   "base": "http://h/",
+   "ref": ".",
+   "ok": "http://h/"
+  },
+  {
+   "base": "http://h/",
+   "ref": "..",
+   "ok": "http://h/"
+  },
+  {
+   "base": "http://h/",
+   "ref": "d/",
+   "ok": "http://h/d/"
+  },
+  {
+   "base": "http://h/",
+   "ref": "d/./e/../f",
+   "ok": "http://h/d/f"
+  },
+  {
+   "base": "http://h/",
+   "ref": "http://x/y",
+   "ok": "http://x/y"
+  },
+  {
+   "base": "http://h/",
+   "ref": "https:rel",
+   "ok": "https:rel"
+  },
+  {
+   "base": "http://h/",
+   "ref": "http:rel",
+   "ok": "http://h/rel"
+  },
+  {
+   "base": "http://h/",
+   "ref": "mailto:x",
+   "ok": "mailto:x"
+  },
+  {
+   "base": "http://h/",
+   "ref": "a//b",
+   "ok": "http://h/a/b"
+  },
+  {
+   "base": "http://h/",
+   "ref": "./",
+   "ok": "http://h/"
+  },
+  {
+   "base": "http://h/",
+   "ref": "../",
+   "ok": "http://h/"
+  },
+  {
+   "base": "http://h/",
+   "ref": "?",
+   "ok": "http://h/?"
+  },
+  {
+   "base": "http://h/",
+   "ref": "#",
+   "ok": "http://h/#"
+  },
+  {
+   "base": "http://h/",
+   "ref": "d?x#y",
+   "ok": "http://h/d?x#y"
+  },
+  {
+   "base": "http://h/",
+   "ref": "%2e%2e/d",
+   "ok": "http://h/%2e%2e/d"
+  },
+  {
+   "base": "http://h/",
+   "ref": "  d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h/",
+   "ref": "javascript:alert(1)",
+   "ok": "javascript:alert(1)"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "./d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "../d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "../../../d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "/d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "//other/d",
+   "ok": "http://other/d"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "?q2",
+   "ok": "http://h/a?q2"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "#f2",
+   "ok": "http://h/a?q#f2"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "",
+   "ok": "http://h/a?q#f"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": ".",
+   "ok": "http://h/"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "..",
+   "ok": "http://h/"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "d/",
+   "ok": "http://h/d/"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "d/./e/../f",
+   "ok": "http://h/d/f"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "http://x/y",
+   "ok": "http://x/y"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "https:rel",
+   "ok": "https:rel"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "http:rel",
+   "ok": "http://h/rel"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "mailto:x",
+   "ok": "mailto:x"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "a//b",
+   "ok": "http://h/a/b"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "./",
+   "ok": "http://h/"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "../",
+   "ok": "http://h/"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "?",
+   "ok": "http://h/a?"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "#",
+   "ok": "http://h/a?q#"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "d?x#y",
+   "ok": "http://h/d?x#y"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "%2e%2e/d",
+   "ok": "http://h/%2e%2e/d"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "  d",
+   "ok": "http://h/d"
+  },
+  {
+   "base": "http://h/a?q#f",
+   "ref": "javascript:alert(1)",
+   "ok": "javascript:alert(1)"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "d",
+   "ok": "https://h/x/d"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "./d",
+   "ok": "https://h/x/d"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "../d",
+   "ok": "https://h/d"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "../../../d",
+   "ok": "https://h/d"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "/d",
+   "ok": "https://h/d"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "//other/d",
+   "ok": "https://other/d"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "?q2",
+   "ok": "https://h/x/y.php?q2"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "#f2",
+   "ok": "https://h/x/y.php?p=1#f2"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "",
+   "ok": "https://h/x/y.php?p=1"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": ".",
+   "ok": "https://h/x/"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "..",
+   "ok": "https://h/"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "d/",
+   "ok": "https://h/x/d/"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "d/./e/../f",
+   "ok": "https://h/x/d/f"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "http://x/y",
+   "ok": "http://x/y"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "https:rel",
+   "ok": "https://h/x/rel"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "http:rel",
+   "ok": "http:rel"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "mailto:x",
+   "ok": "mailto:x"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "a//b",
+   "ok": "https://h/x/a/b"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "./",
+   "ok": "https://h/x/"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "../",
+   "ok": "https://h/"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "?",
+   "ok": "https://h/x/y.php?"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "#",
+   "ok": "https://h/x/y.php?p=1#"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "d?x#y",
+   "ok": "https://h/x/d?x#y"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "%2e%2e/d",
+   "ok": "https://h/x/%2e%2e/d"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "  d",
+   "ok": "https://h/x/d"
+  },
+  {
+   "base": "https://h/x/y.php?p=1",
+   "ref": "javascript:alert(1)",
+   "ok": "javascript:alert(1)"
+  },
+  {
+   "base": "",
+   "ref": "d",
+   "ok": "d"
+  },
+  {
+   "base": "",
+   "ref": "./d",
+   "ok": "./d"
+  },
+  {
+   "base": "",
+   "ref": "../d",
+   "ok": "../d"
+  },
+  {
+   "base": "",
+   "ref": "../../../d",
+   "ok": "../../../d"
+  },
+  {
+   "base": "",
+   "ref": "/d",
+   "ok": "/d"
+  },
+  {
+   "base": "",
+   "ref": "//other/d",
+   "ok": "//other/d"
+  },
+  {
+   "base": "",
+   "ref": "?q2",
+   "ok": "?q2"
+  },
+  {
+   "base": "",
+   "ref": "#f2",
+   "ok": "#f2"
+  },
+  {
+   "base": "",
+   "ref": "",
+   "ok": ""
+  },
+  {
+   "base": "",
+   "ref": ".",
+   "ok": "."
+  },
+  {
+   "base": "",
+   "ref": "..",
+   "ok": ".."
+  },
+  {
+   "base": "",
+   "ref": "d/",
+   "ok": "d/"
+  },
+  {
+   "base": "",
+   "ref": "d/./e/../f",
+   "ok": "d/./e/../f"
+  },
+  {
+   "base": "",
+   "ref": "http://x/y",
+   "ok": "http://x/y"
+  },
+  {
+   "base": "",
+   "ref": "https:rel",
+   "ok": "https:rel"
+  },
+  {
+   "base": "",
+   "ref": "http:rel",
+   "ok": "http:rel"
+  },
+  {
+   "base": "",
+   "ref": "mailto:x",
+   "ok": "mailto:x"
+  },
+  {
+   "base": "",
+   "ref": "a//b",
+   "ok": "a//b"
+  },
+  {
+   "base": "",
+   "ref": "./",
+   "ok": "./"
+  },
+  {
+   "base": "",
+   "ref": "../",
+   "ok": "../"
+  },
+  {
+   "base": "",
+   "ref": "?",
+   "ok": "?"
+  },
+  {
+   "base": "",
+   "ref": "#",
+   "ok": "#"
+  },
+  {
+   "base": "",
+   "ref": "d?x#y",
+   "ok": "d?x#y"
+  },
+  {
+   "base": "",
+   "ref": "%2e%2e/d",
+   "ok": "%2e%2e/d"
+  },
+  {
+   "base": "",
+   "ref": "  d",
+   "ok": "  d"
+  },
+  {
+   "base": "",
+   "ref": "javascript:alert(1)",
+   "ok": "javascript:alert(1)"
+  }
+ ],
+ "defrag": [
+  {
+   "url": "http://example.onion/a/b/c.txt",
+   "ok": [
+    "http://example.onion/a/b/c.txt",
+    ""
+   ]
+  },
+  {
+   "url": "HTTP://Example.ONION:8080/A?q=1#f",
+   "ok": [
+    "http://Example.ONION:8080/A?q=1",
+    "f"
+   ]
+  },
+  {
+   "url": "//host/p",
+   "ok": [
+    "//host/p",
+    ""
+   ]
+  },
+  {
+   "url": "/abs/path?x=1",
+   "ok": [
+    "/abs/path?x=1",
+    ""
+   ]
+  },
+  {
+   "url": "rel/path",
+   "ok": [
+    "rel/path",
+    ""
+   ]
+  },
+  {
+   "url": "",
+   "ok": [
+    "",
+    ""
+   ]
+  },
+  {
+   "url": "http://h",
+   "ok": [
+    "http://h",
+    ""
+   ]
+  },
+  {
+   "url": "http://h/",
+   "ok": [
+    "http://h/",
+    ""
+   ]
+  },
+  {
+   "url": "http://h?q",
+   "ok": [
+    "http://h?q",
+    ""
+   ]
+  },
+  {
+   "url": "http://h#f",
+   "ok": [
+    "http://h",
+    "f"
+   ]
+  },
+  {
+   "url": "http://u:p@h:1/x",
+   "ok": [
+    "http://u:p@h:1/x",
+    ""
+   ]
+  },
+  {
+   "url": "http://u@h/",
+   "ok": [
+    "http://u@h/",
+    ""
+   ]
+  },
+  {
+   "url": "http://[::1]:8080/x",
+   "ok": [
+    "http://[::1]:8080/x",
+    ""
+   ]
+  },
+  {
+   "url": "http://[fe80::1%eth0]/",
+   "ok": [
+    "http://[fe80::1%eth0]/",
+    ""
+   ]
+  },
+  {
+   "url": "http://[::1",
+   "ok": [
+    "http://[::1",
+    ""
+   ]
+  },
+  {
+   "url": "http://::1]/",
+   "ok": [
+    "http://::1]/",
+    ""
+   ]
+  },
+  {
+   "url": "http://[127.0.0.1]/",
+   "ok": [
+    "http://[127.0.0.1]/",
+    ""
+   ]
+  },
+  {
+   "url": "http://[v1.fe]/",
+   "ok": [
+    "http://[v1.fe]/",
+    ""
+   ]
+  },
+  {
+   "url": "http://[vz.x]/",
+   "ok": [
+    "http://[vz.x]/",
+    ""
+   ]
+  },
+  {
+   "url": "  http://h/lead",
+   "ok": [
+    "  http://h/lead",
+    ""
+   ]
+  },
+  {
+   "url": "http://h/t\tab\nnl\r",
+   "ok": [
+    "http://h/t\tab\nnl\r",
+    ""
+   ]
+  },
+  {
+   "url": "mailto:a@b",
+   "ok": [
+    "mailto:a@b",
+    ""
+   ]
+  },
+  {
+   "url": "a:b",
+   "ok": [
+    "a:b",
+    ""
+   ]
+  },
+  {
+   "url": "1http://x",
+   "ok": [
+    "1http://x",
+    ""
+   ]
+  },
+  {
+   "url": "http:x",
+   "ok": [
+    "http:x",
+    ""
+   ]
+  },
+  {
+   "url": "http://h/%7Euser/%2F",
+   "ok": [
+    "http://h/%7Euser/%2F",
+    ""
+   ]
+  },
+  {
+   "url": "http://h/;p?q",
+   "ok": [
+    "http://h/;p?q",
+    ""
+   ]
+  },
+  {
+   "url": "http://h/a;b/c;d",
+   "ok": [
+    "http://h/a;b/c;d",
+    ""
+   ]
+  },
+  {
+   "url": "/events;x?y=1",
+   "ok": [
+    "/events;x?y=1",
+    ""
+   ]
+  },
+  {
+   "url": "http://h:/x",
+   "ok": [
+    "http://h:/x",
+    ""
+   ]
+  },
+  {
+   "url": "http://h:abc/",
+   "ok": [
+    "http://h:abc/",
+    ""
+   ]
+  },
+  {
+   "url": "http://h:99999/",
+   "ok": [
+    "http://h:99999/",
+    ""
+   ]
+  },
+  {
+   "url": "http://É.onion/é",
+   "ok": [
+    "http://É.onion/é",
+    ""
+   ]
+  },
+  {
+   "url": "http://h/a#b#c",
+   "ok": [
+    "http://h/a",
+    "b#c"
+   ]
+  },
+  {
+   "url": "http://h/a?b?c",
+   "ok": [
+    "http://h/a?b?c",
+    ""
+   ]
+  },
+  {
+   "url": "file:///etc/passwd",
+   "ok": [
+    "file:///etc/passwd",
+    ""
+   ]
+  },
+  {
+   "url": "s3://bucket/key",
+   "ok": [
+    "s3://bucket/key",
+    ""
+   ]
+  }
+ ],
+ "unquote": [
+  {
+   "s": "abc",
+   "unquote": "abc",
+   "unquote_plus": "abc"
+  },
+  {
+   "s": "a%20b",
+   "unquote": "a b",
+   "unquote_plus": "a b"
+  },
+  {
+   "s": "%E2%82%AC",
+   "unquote": "€",
+   "unquote_plus": "€"
+  },
+  {
+   "s": "%e2%82",
+   "unquote": "�",
+   "unquote_plus": "�"
+  },
+  {
+   "s": "%zz",
+   "unquote": "%zz",
+   "unquote_plus": "%zz"
+  },
+  {
+   "s": "%4",
+   "unquote": "%4",
+   "unquote_plus": "%4"
+  },
+  {
+   "s": "%",
+   "unquote": "%",
+   "unquote_plus": "%"
+  },
+  {
+   "s": "é%20",
+   "unquote": "é ",
+   "unquote_plus": "é "
+  },
+  {
+   "s": "%C3é",
+   "unquote": "�é",
+   "unquote_plus": "�é"
+  },
+  {
+   "s": "a+b",
+   "unquote": "a+b",
+   "unquote_plus": "a b"
+  },
+  {
+   "s": "%2B+%20",
+   "unquote": "++ ",
+   "unquote_plus": "+  "
+  },
+  {
+   "s": "%F0%9F%98%80",
+   "unquote": "😀",
+   "unquote_plus": "😀"
+  },
+  {
+   "s": "%ff%fe",
+   "unquote": "��",
+   "unquote_plus": "��"
+  },
+  {
+   "s": "",
+   "unquote": "",
+   "unquote_plus": ""
+  },
+  {
+   "s": "100%",
+   "unquote": "100%",
+   "unquote_plus": "100%"
+  }
+ ],
+ "quote": [
+  {
+   "s": "abc def",
+   "slash": "abc%20def",
+   "none": "abc%20def",
+   "plus": "abc+def",
+   "plus_slash": "abc+def"
+  },
+  {
+   "s": "a/b",
+   "slash": "a/b",
+   "none": "a%2Fb",
+   "plus": "a%2Fb",
+   "plus_slash": "a/b"
+  },
+  {
+   "s": "é",
+   "slash": "%C3%A9",
+   "none": "%C3%A9",
+   "plus": "%C3%A9",
+   "plus_slash": "%C3%A9"
+  },
+  {
+   "s": "~_.-",
+   "slash": "~_.-",
+   "none": "~_.-",
+   "plus": "~_.-",
+   "plus_slash": "~_.-"
+  },
+  {
+   "s": "a+b&c=d",
+   "slash": "a%2Bb%26c%3Dd",
+   "none": "a%2Bb%26c%3Dd",
+   "plus": "a%2Bb%26c%3Dd",
+   "plus_slash": "a%2Bb%26c%3Dd"
+  },
+  {
+   "s": "😀",
+   "slash": "%F0%9F%98%80",
+   "none": "%F0%9F%98%80",
+   "plus": "%F0%9F%98%80",
+   "plus_slash": "%F0%9F%98%80"
+  },
+  {
+   "s": "/a b/c?",
+   "slash": "/a%20b/c%3F",
+   "none": "%2Fa%20b%2Fc%3F",
+   "plus": "%2Fa+b%2Fc%3F",
+   "plus_slash": "/a+b/c%3F"
+  },
+  {
+   "s": "",
+   "slash": "",
+   "none": "",
+   "plus": "",
+   "plus_slash": ""
+  },
+  {
+   "s": "%",
+   "slash": "%25",
+   "none": "%25",
+   "plus": "%25",
+   "plus_slash": "%25"
+  }
+ ],
+ "qs": [
+  {
+   "qs": "a=1&b=2",
+   "blank": [
+    [
+     "a",
+     "1"
+    ],
+    [
+     "b",
+     "2"
+    ]
+   ],
+   "noblank": [
+    [
+     "a",
+     "1"
+    ],
+    [
+     "b",
+     "2"
+    ]
+   ]
+  },
+  {
+   "qs": "a=1&a=2",
+   "blank": [
+    [
+     "a",
+     "1"
+    ],
+    [
+     "a",
+     "2"
+    ]
+   ],
+   "noblank": [
+    [
+     "a",
+     "1"
+    ],
+    [
+     "a",
+     "2"
+    ]
+   ]
+  },
+  {
+   "qs": "a",
+   "blank": [
+    [
+     "a",
+     ""
+    ]
+   ],
+   "noblank": []
+  },
+  {
+   "qs": "a=",
+   "blank": [
+    [
+     "a",
+     ""
+    ]
+   ],
+   "noblank": []
+  },
+  {
+   "qs": "=v",
+   "blank": [
+    [
+     "",
+     "v"
+    ]
+   ],
+   "noblank": [
+    [
+     "",
+     "v"
+    ]
+   ]
+  },
+  {
+   "qs": "&&a=1&",
+   "blank": [
+    [
+     "a",
+     "1"
+    ]
+   ],
+   "noblank": [
+    [
+     "a",
+     "1"
+    ]
+   ]
+  },
+  {
+   "qs": "a=1;b=2",
+   "blank": [
+    [
+     "a",
+     "1;b=2"
+    ]
+   ],
+   "noblank": [
+    [
+     "a",
+     "1;b=2"
+    ]
+   ]
+  },
+  {
+   "qs": "k=a+b%20c",
+   "blank": [
+    [
+     "k",
+     "a b c"
+    ]
+   ],
+   "noblank": [
+    [
+     "k",
+     "a b c"
+    ]
+   ]
+  },
+  {
+   "qs": "x=%zz",
+   "blank": [
+    [
+     "x",
+     "%zz"
+    ]
+   ],
+   "noblank": [
+    [
+     "x",
+     "%zz"
+    ]
+   ]
+  },
+  {
+   "qs": "kinds=crawl.file&match=(?i)passw",
+   "blank": [
+    [
+     "kinds",
+     "crawl.file"
+    ],
+    [
+     "match",
+     "(?i)passw"
+    ]
+   ],
+   "noblank": [
+    [
+     "kinds",
+     "crawl.file"
+    ],
+    [
+     "match",
+     "(?i)passw"
+    ]
+   ]
+  },
+  {
+   "qs": "since=1&since=2",
+   "blank": [
+    [
+     "since",
+     "1"
+    ],
+    [
+     "since",
+     "2"
+    ]
+   ],
+   "noblank": [
+    [
+     "since",
+     "1"
+    ],
+    [
+     "since",
+     "2"
+    ]
+   ]
+  },
+  {
+   "qs": "token=s%C3%A9",
+   "blank": [
+    [
+     "token",
+     "sé"
+    ]
+   ],
+   "noblank": [
+    [
+     "token",
+     "sé"
+    ]
+   ]
+  }
+ ],
+ "urlencode": [
+  {
+   "pairs": [
+    [
+     "a",
+     "1"
+    ],
+    [
+     "b",
+     "x y"
+    ]
+   ],
+   "out": "a=1&b=x+y"
+  },
+  {
+   "pairs": [
+    [
+     "k",
+     "a&b=c"
+    ],
+    [
+     "é",
+     "/"
+    ]
+   ],
+   "out": "k=a%26b%3Dc&%C3%A9=%2F"
+  },
+  {
+   "pairs": [],
+   "out": ""
+  }
+ ],
+ "unsplit": [
+  {
+   "parts": [
+    "http",
+    "example.onion",
+    "/a/b/c.txt",
+    "",
+    ""
+   ],
+   "out": "http://example.onion/a/b/c.txt"
+  },
+  {
+   "parts": [
+    "http",
+    "Example.ONION:8080",
+    "/A",
+    "q=1",
+    "f"
+   ],
+   "out": "http://Example.ONION:8080/A?q=1#f"
+  },
+  {
+   "parts": [
+    "",
+    "host",
+    "/p",
+    "",
+    ""
+   ],
+   "out": "//host/p"
+  },
+  {
+   "parts": [
+    "",
+    "",
+    "/abs/path",
+    "x=1",
+    ""
+   ],
+   "out": "/abs/path?x=1"
+  },
+  {
+   "parts": [
+    "",
+    "",
+    "rel/path",
+    "",
+    ""
+   ],
+   "out": "rel/path"
+  },
+  {
+   "parts": [
+    "",
+    "",
+    "",
+    "",
+    ""
+   ],
+   "out": ""
+  },
+  {
+   "parts": [
+    "http",
+    "h",
+    "",
+    "",
+    ""
+   ],
+   "out": "http://h"
+  },
+  {
+   "parts": [
+    "http",
+    "h",
+    "/",
+    "",
+    ""
+   ],
+   "out": "http://h/"
+  },
+  {
+   "parts": [
+    "http",
+    "h",
+    "",
+    "q",
+    ""
+   ],
+   "out": "http://h?q"
+  },
+  {
+   "parts": [
+    "http",
+    "h",
+    "",
+    "",
+    "f"
+   ],
+   "out": "http://h#f"
+  },
+  {
+   "parts": [
+    "http",
+    "u:p@h:1",
+    "/x",
+    "",
+    ""
+   ],
+   "out": "http://u:p@h:1/x"
+  },
+  {
+   "parts": [
+    "http",
+    "u@h",
+    "/",
+    "",
+    ""
+   ],
+   "out": "http://u@h/"
+  },
+  {
+   "parts": [
+    "http",
+    "[::1]:8080",
+    "/x",
+    "",
+    ""
+   ],
+   "out": "http://[::1]:8080/x"
+  },
+  {
+   "parts": [
+    "http",
+    "[fe80::1%eth0]",
+    "/",
+    "",
+    ""
+   ],
+   "out": "http://[fe80::1%eth0]/"
+  },
+  {
+   "parts": [
+    "http",
+    "[v1.fe]",
+    "/",
+    "",
+    ""
+   ],
+   "out": "http://[v1.fe]/"
+  },
+  {
+   "parts": [
+    "http",
+    "h",
+    "/lead",
+    "",
+    ""
+   ],
+   "out": "http://h/lead"
+  },
+  {
+   "parts": [
+    "http",
+    "h",
+    "/tabnl",
+    "",
+    ""
+   ],
+   "out": "http://h/tabnl"
+  },
+  {
+   "parts": [
+    "mailto",
+    "",
+    "a@b",
+    "",
+    ""
+   ],
+   "out": "mailto:a@b"
+  },
+  {
+   "parts": [
+    "a",
+    "",
+    "b",
+    "",
+    ""
+   ],
+   "out": "a:b"
+  },
+  {
+   "parts": [
+    "",
+    "",
+    "1http://x",
+    "",
+    ""
+   ],
+   "out": "1http://x"
+  },
+  {
+   "parts": [
+    "http",
+    "",
+    "x",
+    "",
+    ""
+   ],
+   "out": "http:x"
+  },
+  {
+   "parts": [
+    "http",
+    "h",
+    "/%7Euser/%2F",
+    "",
+    ""
+   ],
+   "out": "http://h/%7Euser/%2F"
+  },
+  {
+   "parts": [
+    "http",
+    "h",
+    "/;p",
+    "q",
+    ""
+   ],
+   "out": "http://h/;p?q"
+  },
+  {
+   "parts": [
+    "http",
+    "h",
+    "/a;b/c;d",
+    "",
+    ""
+   ],
+   "out": "http://h/a;b/c;d"
+  },
+  {
+   "parts": [
+    "",
+    "",
+    "/events;x",
+    "y=1",
+    ""
+   ],
+   "out": "/events;x?y=1"
+  },
+  {
+   "parts": [
+    "http",
+    "h:",
+    "/x",
+    "",
+    ""
+   ],
+   "out": "http://h:/x"
+  },
+  {
+   "parts": [
+    "http",
+    "h:abc",
+    "/",
+    "",
+    ""
+   ],
+   "out": "http://h:abc/"
+  },
+  {
+   "parts": [
+    "http",
+    "h:99999",
+    "/",
+    "",
+    ""
+   ],
+   "out": "http://h:99999/"
+  },
+  {
+   "parts": [
+    "http",
+    "É.onion",
+    "/é",
+    "",
+    ""
+   ],
+   "out": "http://É.onion/é"
+  },
+  {
+   "parts": [
+    "http",
+    "h",
+    "/a",
+    "",
+    "b#c"
+   ],
+   "out": "http://h/a#b#c"
+  },
+  {
+   "parts": [
+    "http",
+    "h",
+    "/a",
+    "b?c",
+    ""
+   ],
+   "out": "http://h/a?b?c"
+  },
+  {
+   "parts": [
+    "file",
+    "",
+    "/etc/passwd",
+    "",
+    ""
+   ],
+   "out": "file:///etc/passwd"
+  },
+  {
+   "parts": [
+    "s3",
+    "bucket",
+    "/key",
+    "",
+    ""
+   ],
+   "out": "s3://bucket/key"
+  }
+ ],
+ "normpath": [
+  {
+   "path": "",
+   "out": "."
+  },
+  {
+   "path": "/",
+   "out": "/"
+  },
+  {
+   "path": "//",
+   "out": "//"
+  },
+  {
+   "path": "///",
+   "out": "/"
+  },
+  {
+   "path": "/a/./b/../c",
+   "out": "/a/c"
+  },
+  {
+   "path": "a/../..",
+   "out": ".."
+  },
+  {
+   "path": "../a",
+   "out": "../a"
+  },
+  {
+   "path": "/../a",
+   "out": "/a"
+  },
+  {
+   "path": "a//b/",
+   "out": "a/b"
+  },
+  {
+   "path": ".",
+   "out": "."
+  },
+  {
+   "path": "/a/b/..",
+   "out": "/a"
+  },
+  {
+   "path": "//a/b",
+   "out": "//a/b"
+  },
+  {
+   "path": "///a/b",
+   "out": "/a/b"
+  },
+  {
+   "path": "a/./",
+   "out": "a"
+  }
+ ]
+}
