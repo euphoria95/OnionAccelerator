@@ -8,7 +8,7 @@
 
 ## Progress Bars
 
-- Utilizes `tqdm` to show clear download progress:
+- Shows clear download progress:
   - A single aggregated bar for multi-downloads.
   - A dedicated bar per file in partial-download mode, with its total filled in once the size is known.
 
@@ -22,17 +22,17 @@
 
 ## Logging
 
-- Generates a unique `job_id` each time the script is run.
+- Generates a unique `job_id` for each run.
 - Writes detailed logs (DEBUG level) to a timestamped file in the `logs/` directory.
 - Outputs essential logs (INFO level) to the console.
 
 ## User-Agents
 
-- Loads random User-Agent strings from the first column of `UserAgents.tsv` (tab-separated; subsequent columns such as usage weights are ignored).
+- Draws User-Agent strings from a built-in list, or from the first column of a `UserAgents.tsv` in the current directory (tab-separated; later columns are ignored).
 
 ## Seamless Fallback
 
-- In multi and partial mode, if none of the four size probes can establish a file size, the script automatically switches to a single GET request and proceeds with a standard download. The same applies when a response arrives under a `Content-Encoding`: the length it advertises describes the compressed transfer rather than the file, so it is not safe to split into ranges.
+- In multi and partial mode, if none of the four size probes can establish a file size, the program switches to a single GET request and proceeds with a standard download. The same applies when a response arrives under a `Content-Encoding`: the length it advertises describes the compressed transfer rather than the file, so it is not safe to split into ranges.
 
 ## Usage
 
@@ -52,27 +52,27 @@ shared or logged host that difference matters.
 
 ```bash
 # Provision / manage the native Tor proxy farm:
-python3 OnionAccelerator.py --farm <up|status|down|destroy> [--count N] [--base-port PORT] [--bootstrap-timeout SEC] [--farm-tune off|onion|onion-aggressive]
+onion-accelerator --farm <up|status|down|destroy> [--count N] [--base-port PORT] [--bootstrap-timeout SEC] [--farm-tune off|onion|onion-aggressive]
 
 # Download / speedtest through the proxies:
-python3 OnionAccelerator.py --mode <multi|partial|speedtest> [--url URL ...] [--retries N] [--piece-size SIZE] [--fresh] [--external] [--test-url URL]
+onion-accelerator --mode <multi|partial|speedtest> [--url URL ...] [--retries N] [--piece-size SIZE] [--fresh] [--external] [--test-url URL]
 
 # Read a remote archive's file tree without downloading it:
-python3 OnionAccelerator.py --mode tree [--url URL] [--external] [-- <rvtree arguments>]
+onion-accelerator --mode tree [--url URL] [--external] [-- <rvtree arguments>]
 
 # Recursively map an open directory (and optionally download what it finds):
-python3 OnionAccelerator.py --mode crawl [--url URL ...] [--max-depth N] [--order bfs|dfs] [--socks host:port,...] [--download]
+onion-accelerator --mode crawl [--url URL ...] [--max-depth N] [--order bfs|dfs] [--socks host:port,...] [--download]
 
 # Ask what a target is before crawling it, and see what can be read:
-python3 OnionAccelerator.py --mode crawl --detect [--url URL ...]
-python3 OnionAccelerator.py --list-profiles
+onion-accelerator --mode crawl --detect [--url URL ...]
+onion-accelerator --list-profiles
 
 # Mirror a crawl or a tree listing to an external script while it runs:
-python3 OnionAccelerator.py --mode <crawl|tree> [--url URL] --stream [HOST:PORT]
+onion-accelerator --mode <crawl|tree> [--url URL] --stream [HOST:PORT]
 curl -sN 'http://127.0.0.1:8787/events?kinds=crawl.file&match=(?i)keyword'
 
 # The per-mode reference: what each mode does and which flags reach it.
-python3 OnionAccelerator.py --full-help [<multi|partial|speedtest|tree|crawl|farm>]
+onion-accelerator --full-help [<multi|partial|speedtest|tree|crawl|farm>]
 ```
 
 Exactly one of `--farm` or `--mode` must be given.
@@ -100,34 +100,34 @@ Exactly one of `--farm` or `--mode` must be given.
 
 ```bash
 # One file, no URLs.txt anywhere in sight:
-python3 OnionAccelerator.py --mode partial --url https://example.onion/backup.iso
+onion-accelerator --mode partial --url https://example.onion/backup.iso
 
 # Multi-download mode, retrying up to 3 times:
-python3 OnionAccelerator.py --mode multi --retries 3
+onion-accelerator --mode multi --retries 3
 
 # Partial-download mode, every lane on one file at a time; killed? run it again and it resumes:
-python3 OnionAccelerator.py --mode partial
+onion-accelerator --mode partial
 
 # Bigger pieces over more lanes, or throw away a partial download and start over:
-python3 OnionAccelerator.py --mode partial --piece-size 16M --circuits-per-endpoint 4
-python3 OnionAccelerator.py --mode partial --url https://example.onion/backup.iso --fresh
+onion-accelerator --mode partial --piece-size 16M --circuits-per-endpoint 4
+onion-accelerator --mode partial --url https://example.onion/backup.iso --fresh
 
 # Speedtest mode, checks each proxy port:
-python3 OnionAccelerator.py --mode speedtest
+onion-accelerator --mode speedtest
 
 # Multi-download using the external proxy list instead of local Docker Tor:
-python3 OnionAccelerator.py --mode multi --external
+onion-accelerator --mode multi --external
 
 # External mode, verifying proxies against your own endpoint (keeps real
 # targets private) instead of a random URL from URLs.txt:
-python3 OnionAccelerator.py --mode multi --external --test-url http://your-own-service.onion/ping
+onion-accelerator --mode multi --external --test-url http://your-own-service.onion/ping
 
 # Map the open directories in URLs.txt three levels deep:
-python3 OnionAccelerator.py --mode crawl --max-depth 3
+onion-accelerator --mode crawl --max-depth 3
 
 # Two seeds on the command line, no file involved:
-python3 OnionAccelerator.py --mode crawl --url https://a.onion/dumps/ --url https://b.onion/
+onion-accelerator --mode crawl --url https://a.onion/dumps/ --url https://b.onion/
 
 # What does each mode actually take?
-python3 OnionAccelerator.py --full-help crawl
+onion-accelerator --full-help crawl
 ```

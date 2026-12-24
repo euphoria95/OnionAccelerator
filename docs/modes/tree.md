@@ -4,7 +4,7 @@
   `.tar.xz`) using HTTP Range requests, **without downloading it**. A 100 GB archive costs
   kilobytes to read, because every supported format keeps its metadata somewhere a handful
   of range requests can reach.
-- Backed by [`remote_viewer/rvtree`](../../remote_viewer/), driven over the same `host:port`
+- Runs over the same `host:port`
   SOCKS5 pool the download modes use — so a `--farm` of independent Tor daemons, or an
   `--external` proxy list, gives it real parallelism.
 - Solves the **proof-of-work gates** some services put in front of a download, and says
@@ -24,26 +24,26 @@ runs it over OnionAccelerator's proxy fleet.
 
 ```bash
 # What is in this archive, and what did it cost to find out?
-python3 OnionAccelerator.py --mode tree --url https://example.onion/backup.rar
+onion-accelerator --mode tree --url https://example.onion/backup.rar
 
 # The same thing spelled the long way. --url is inserted exactly here.
-python3 OnionAccelerator.py --mode tree -- list https://example.onion/backup.rar
+onion-accelerator --mode tree -- list https://example.onion/backup.rar
 
 # Server capabilities and archive shape first — about 65 KiB.
-python3 OnionAccelerator.py --mode tree -- probe https://example.onion/backup.tar.xz
+onion-accelerator --mode tree -- probe https://example.onion/backup.tar.xz
 
 # Pull one member out of it. --url lands before the member path, where rvtree wants it.
-python3 OnionAccelerator.py --mode tree --url https://example.onion/backup.rar -- extract etc/hosts -o hosts
+onion-accelerator --mode tree --url https://example.onion/backup.rar -- extract etc/hosts -o hosts
 
 # Stream a huge tree as it is discovered, so an interrupted run keeps what it had.
-python3 OnionAccelerator.py --mode tree -- list https://example.onion/big.tar.xz -f ndjson > tree.ndjson
+onion-accelerator --mode tree -- list https://example.onion/big.tar.xz -f ndjson > tree.ndjson
 
 # Through the external proxy list instead of a local farm.
-python3 OnionAccelerator.py --mode tree --external --test-url http://your-own/ping -- list https://example.onion/a.7z
+onion-accelerator --mode tree --external --test-url http://your-own/ping -- list https://example.onion/a.7z
 
 # A target behind a proof-of-work gate that then refuses ranges: pay for one full pass
 # and keep the file (--spool-temp throws it away once the listing is printed).
-python3 OnionAccelerator.py --mode tree --url https://example.onion/DEADBEEF/addresses.7z -- list --spool addresses.7z
+onion-accelerator --mode tree --url https://example.onion/DEADBEEF/addresses.7z -- list --spool addresses.7z
 ```
 
 **Why the farm matters here.** rvtree's own default is a single Tor daemon with several
@@ -76,8 +76,8 @@ that it is a single daemon, and suggests bringing a farm up. It works, but one d
 the thing that made it slow in the first place:
 
 ```bash
-sudo python3 OnionAccelerator.py --farm up --count 8
-python3 OnionAccelerator.py --mode tree -- list https://example.onion/backup.rar
+sudo onion-accelerator --farm up --count 8
+onion-accelerator --mode tree -- list https://example.onion/backup.rar
 ```
 
 rvtree writes its own full debug log to `logs/rvtree_<job_id>.log` for every run. Add `-v`
@@ -101,7 +101,29 @@ believing it can cost: `--max-output` (1 GiB for an extracted member), `--max-me
 `--max-fetch` (64 MiB of downloading for one extraction). They go after `--` like every other
 rvtree option. Reaching one exits 3 and says which flag raises it. `extract -o` does not
 replace an existing file without `--force`. Details:
-[Hostile archives](../../remote_viewer/README.md#hostile-archives).
+[Hostile archives](#hostile-archives).
+
+## Hostile archives
+
+Every size, count and offset in an archive was written by whoever made it, and here that is
+the other side. rvtree treats them as claims:
+
+- a count must fit in the bytes that are there to back it, and a header, index or directory
+  is refused by its declared size *before* it is fetched (`--max-metadata`);
+- a decompressor is stopped at the size the archive declares, so a few hundred bytes cannot
+  turn into gigabytes, and data that ends early is an error and not a short file;
+- a member is written out as it is decoded, never held whole, up to `--max-output`. The file
+  appears under its name only when it is complete and its checksum, where the format has
+  one, is right. `.tar` has none, and neither does an xz block that uses CRC64 (the `xz`
+  default): that one is checked for length only;
+- `--max-fetch` covers every format. For a `.tar.xz` the cost is not known in advance, so it
+  is counted while walking and the walk stops when it is reached;
+- names are escaped in `tree` and `long` output and in messages (`\x1b`), so an archive
+  cannot redraw your terminal. `json` and `ndjson` carry the exact name, escaped as JSON;
+- the external RAR program is never shown a link that has data or a path that leaves its
+  directory, and it runs with a time limit and a limit on what it may write.
+
+Reaching a limit exits 3 and names the flag that raises it.
 
 ## Gates, and servers that refuse ranges
 
@@ -114,7 +136,7 @@ solves the challenge — it is a cost function, not a secret, and spending the C
 exactly what the gate asks of any client — and then reports that it did:
 
 ```console
-$ python3 OnionAccelerator.py --mode tree -- probe http://example.onion/DEADBEEF/addresses.7z
+$ onion-accelerator --mode tree -- probe http://example.onion/DEADBEEF/addresses.7z
 size           1,877,268,564 bytes (1.7 GiB)
 gate           proof-of-work — solved; the size above is the real entity
 accept-ranges  NO — only --spool can read this archive, at a full download

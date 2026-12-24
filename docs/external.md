@@ -3,7 +3,7 @@
 Instead of spinning up local Docker Tor instances, pass `--external` to pull a ready-made list of remote `ip:port` SOCKS5 proxies:
 
 ```bash
-python3 OnionAccelerator.py --mode multi --external
+onion-accelerator --mode multi --external
 ```
 
 - **Fetched fresh every run.** The list is downloaded from the public source on each invocation and is **never written to disk**, so every execution uses an up-to-date set of proxies.

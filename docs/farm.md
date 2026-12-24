@@ -6,27 +6,27 @@ Tor instances** — no containers. Each instance is a **client-only** SOCKS5 pro
 
 | `--farm-backend` | What it is | Needs |
 |---|---|---|
-| `process` (default unless root) | plain `tor -f` children under `~/.local/state/onionaccelerator/farm` (or `$ONIONACCELERATOR_FARM_DIR`), one DataDirectory, pidfile and control socket each | any Linux or macOS user with a `tor` binary (`$ONIONACCELERATOR_TOR` names one) |
+| `process` (default unless root) | plain `tor -f` children under `~/.local/state/onionaccelerator/farm` (or `$ONIONACCELERATOR_FARM_DIR`), one DataDirectory, pidfile and control socket each | any Linux user with a `tor` binary (`$ONIONACCELERATOR_TOR` names one) |
 | `systemd` | the original: `tor-instance-create` + `tor@<name>` units | root, Debian or Ubuntu |
 
 ```bash
 # Create, start, and wait for 20 instances to bootstrap — as an ordinary user:
-python3 OnionAccelerator.py --farm up --count 20
+onion-accelerator --farm up --count 20
 
 # Report each instance's state, SOCKS port, bootstrap % and circuits:
-python3 OnionAccelerator.py --farm status
+onion-accelerator --farm status
 
 # Stop the farm (configs/data kept):
-python3 OnionAccelerator.py --farm down
+onion-accelerator --farm down
 
 # Stop and purge the farm entirely:
-python3 OnionAccelerator.py --farm destroy
+onion-accelerator --farm destroy
 
 # Stay in the foreground, restart what dies, stop cleanly on SIGTERM (containers, user services):
-python3 OnionAccelerator.py --farm run --count 8
+onion-accelerator --farm run --count 8
 
 # The systemd stack, as it always was:
-sudo python3 OnionAccelerator.py --farm up --count 20 --farm-backend systemd
+sudo onion-accelerator --farm up --count 20 --farm-backend systemd
 ```
 
 **What `ok` means.** Tor has bootstrapped and its SOCKS port listens. It does not mean every
@@ -40,8 +40,7 @@ shown as not ok and left alone.
 waits for `GETINFO status/bootstrap-phase` to say `PROGRESS=100` and the SOCKS port to be
 listening, and `--farm status` shows each instance's pid, bootstrap tag and built/total
 circuits from `GETINFO circuit-status`. A tor that is stuck at 40% while its log claims
-100% is reported at 40%. The client behind this is `oacore/torcontrol.py`: standard
-library only, and it speaks exactly `AUTHENTICATE`, those two `GETINFO` keys, and
+100% is reported at 40%. The client behind this speaks exactly `AUTHENTICATE`, those two `GETINFO` keys, and
 `SIGNAL NEWNYM` / `SIGNAL SHUTDOWN` — nothing else. The control port is for bootstrap,
 health and telemetry; it is not a second way to rotate circuits, since a fresh SOCKS
 credential already buys one. A crawl run over a farm instance records its circuit counts
@@ -71,8 +70,8 @@ refuses the whole `up` before anything is created.
 ## Tuning the farm for onion crawling (`--farm-tune`)
 
 ```bash
-sudo python3 OnionAccelerator.py --farm up --count 20 --farm-tune onion
-python3 OnionAccelerator.py --farm status        # shows tune=onion per instance
+sudo onion-accelerator --farm up --count 20 --farm-tune onion
+onion-accelerator --farm status        # shows tune=onion per instance
 ```
 
 `--farm-tune` appends torrc options to every instance. The default, `off`, is the farm's
@@ -103,7 +102,7 @@ introduction backs off and retries without burning a circuit rotation (the fault
 the far end); a failed rendezvous rotates; a malformed address, broken descriptor or
 missing client auth is dropped at once. None of them count against the daemon's health,
 so a dead target can no longer park every healthy farm instance. The download modes
-translate the codes in their log lines (PySocks prints `0xf0: Unknown error`).
+translate the codes in their log lines (`0xf0: Unknown error` on its own says little).
 
 **Applying it to a running farm.** `--farm up` compares each instance's torrc with the
 new one. Changed options are applied with a reload (SIGHUP), which keeps the instance's
@@ -151,10 +150,10 @@ If nothing is listening, it warns and suggests `--farm up`.
 ## Full pipeline
 
 ```bash
-sudo python3 OnionAccelerator.py --farm up --count 20   # bring proxies up
-python3 OnionAccelerator.py --mode speedtest            # sanity-check them
-python3 OnionAccelerator.py --mode multi                # download
-sudo python3 OnionAccelerator.py --farm destroy         # tear down when done
+sudo onion-accelerator --farm up --count 20   # bring proxies up
+onion-accelerator --mode speedtest            # sanity-check them
+onion-accelerator --mode multi                # download
+sudo onion-accelerator --farm destroy         # tear down when done
 ```
 
 The `Dockerfile` at the repository root runs the process backend as the container's main
@@ -162,11 +161,12 @@ process (`--farm run`): an unprivileged user, no systemd, the instances stopped 
 the container is.
 
 ```bash
+./build-static.sh                     # or put the released files into dist/
 docker build -t onionaccelerator .
 # The SOCKS ports are bound to the container's loopback, so share the host's network
 # namespace to use them from the host (and keep them off every other interface):
 docker run -d --name oa-farm --network host -e OA_COUNT=8 onionaccelerator
-python3 OnionAccelerator.py --mode speedtest          # finds 127.0.0.1:5000-5007
+onion-accelerator --mode speedtest          # finds 127.0.0.1:5000-5007
 docker stop oa-farm                                   # SIGTERM: instances shut down cleanly
 ```
 

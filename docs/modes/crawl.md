@@ -27,32 +27,32 @@ of tree or out of budget.
 
 ```bash
 # Map the whole tree under one seed (depth is unlimited by default).
-python3 OnionAccelerator.py --mode crawl --url https://example.onion/dumps/
+onion-accelerator --mode crawl --url https://example.onion/dumps/
 
 # Same, seeded from every line of URLs.txt.
-python3 OnionAccelerator.py --mode crawl
+onion-accelerator --mode crawl
 
 # A quick reconnaissance pass: two levels, fifty directories, then stop.
-python3 OnionAccelerator.py --mode crawl --max-depth 2 --max-pages 50
+onion-accelerator --mode crawl --max-depth 2 --max-pages 50
 
 # Map the shape of the tree breadth-first, then dive once it is known.
-python3 OnionAccelerator.py --mode crawl --order bfs --switch-after 200
+onion-accelerator --mode crawl --order bfs --switch-after 200
 
 # Only the dumps, never the thumbnails.
-python3 OnionAccelerator.py --mode crawl --include '/(dumps?|leaks)/' --exclude '/thumbs/'
+onion-accelerator --mode crawl --include '/(dumps?|leaks)/' --exclude '/thumbs/'
 
 # Through Tor daemons this script does not manage, four circuits on each.
-python3 OnionAccelerator.py --mode crawl --socks 127.0.0.1:9050,127.0.0.1:9052 --circuits-per-endpoint 4
+onion-accelerator --mode crawl --socks 127.0.0.1:9050,127.0.0.1:9052 --circuits-per-endpoint 4
 
 # Map, then pull everything down, mirroring the remote tree under downloads/<host>/.
-python3 OnionAccelerator.py --mode crawl --max-depth 3 --download
+onion-accelerator --mode crawl --max-depth 3 --download
 ```
 
 ## Reading is separate from crawling
 
 The crawler is two halves. The **engine** — frontier, circuit pool, fetcher, report —
 moves bytes and knows nothing about what a listing looks like. The **listing layer**
-(`crawler/listing/`) decides what a fetched page means, and is driven by **templates**:
+(`crates/crawler/src/listing/`) decides what a fetched page means, and is driven by **templates**:
 one small TOML file per known open-directory logic.
 
 That split exists because the two halves change for different reasons. The transport is
@@ -62,10 +62,10 @@ directory is empty"* — both produced a run that reported success and stopped e
 
 ```bash
 # What is this target, and how should it be read? One request per seed.
-python3 OnionAccelerator.py --mode crawl --detect --url https://example.onion/
+onion-accelerator --mode crawl --detect --url https://example.onion/
 
 # What does it already know how to read?
-python3 OnionAccelerator.py --list-profiles
+onion-accelerator --list-profiles
 ```
 
 `--detect` reports one row per template that could apply, ranked. A seed that could not be
@@ -192,7 +192,7 @@ guess as a fact.
 Templates you write live wherever you like:
 
 ```bash
-python3 OnionAccelerator.py --mode crawl --templates ~/profiles \
+onion-accelerator --mode crawl --templates ~/profiles \
     --profile my-target --url https://example.onion/
 ```
 
@@ -200,7 +200,7 @@ A template in `--templates` replaces a built-in of the same name, so a profile f
 engagement's target never has to be committed. `--detect` carries the flag into the command
 it suggests, because a profile loaded from a directory does not exist without it and advice
 that does not run is worse than none. **How to write one:
-[`crawler/listing/templates/README.md`](../../crawler/listing/templates/README.md)** — three
+[`data/templates/README.md`](../../data/templates/README.md)** — three
 worked examples and the full key reference.
 
 ## The target's own index, instead of a crawl
@@ -210,7 +210,7 @@ it holds, reading it is *one request* against the thousands the same tree costs 
 — and it is the only sound way to measure what a crawl missed:
 
 ```bash
-python3 OnionAccelerator.py --mode crawl \
+onion-accelerator --mode crawl \
     --profile tree-dump --url https://example.onion/List_of_files.txt
 ```
 
@@ -321,14 +321,13 @@ Everything lands in `crawls/<job_id>/` (gitignored):
 | `urls.txt` | bare file URLs, ready to feed straight back in |
 
 ```bash
-python3 OnionAccelerator.py --mode crawl --max-depth 3
+onion-accelerator --mode crawl --max-depth 3
 cp crawls/<job_id>/urls.txt URLs.txt
-python3 OnionAccelerator.py --mode partial
+onion-accelerator --mode partial
 ```
 
 `--download` does that for you as a second, sequential phase after the crawl — sequential
-on purpose, because the download stack is threads over `requests` and running it alongside
-the event loop would put two unrelated concurrency models on the same Tor daemons at once.
+on purpose, because the two together would compete for the same Tor daemons.
 It downloads with the remote directory structure **preserved** under
 `downloads/<host>/a/b/file.txt`; a crawled tree routinely holds many same-named files in
 different directories, and the flat `downloads/<host>/file.txt` layout the other modes use

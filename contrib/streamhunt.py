@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Hunt a running OnionAccelerator job for the keywords in scope.
 
-    python3 OnionAccelerator.py --mode crawl --url http://target.onion/ --stream &
+    onion-accelerator --mode crawl --url http://target.onion/ --stream &
     python3 contrib/streamhunt.py --keywords scope.txt --out hits.jsonl
 
 Attaches to a run's event stream, matches every finding against a list of keywords, and
@@ -26,7 +26,7 @@ This is the minimal example. To keep what a run finds -- scored, searchable, dif
 against the last time -- rather than print it, use the index, which is this script with a
 database behind it:
 
-    python3 OnionAccelerator.py --mode index live --stream-url http://127.0.0.1:8787
+    onion-accelerator --mode index live --stream-url http://127.0.0.1:8787
 
 (index/live.py reconnects and records gaps the same way, and mends a gap from the run's
 own directory.) See docs/modes/index.md.
