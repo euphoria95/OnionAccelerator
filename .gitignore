@@ -5,7 +5,6 @@ downloads/
 partials/
 crawls/
 .pytest_cache/
-*.egg-info/
 .serena/
 .claude/
 .tokensave/
@@ -19,20 +18,17 @@ URLs.txt
 # Recon output: every line names a live onion service. Local evidence, not source.
 *.jsonl
 
-# rvtree-test/ is a local conformance stack: a multi-GiB archive corpus, docker
-# images, a RARLAB trial binary, and (under the onion profile) a hidden service
-# private key. All generated, none of it source.
-rvtree-test/
-
-# Test archive corpus: generated on demand by tests/make_fixtures.sh (conftest.py
-# runs it when files are missing). ~300 MB, never commit.
-remote_viewer/tests/fixtures/
+# Built here, never source: cargo's output, the static files, the test archives
+# (tests/make_fixtures.sh), and the checkout of branch `python` that parity/ compares with.
+/target/
+/dist/
+/tests/fixtures/
+/reference/
 
 # contrib/sensor.py: a sidejob incident tool, not part of the project proper.
 contrib/sensor.py
+rvtree-test/
 
 # The torrc tuning guide --farm-tune was drawn from: a personal research write-up,
 # kept locally as reference. The README records what was taken from it and why.
 Tor Client Performance Tuning torrc, Circuits, and the Stack Beneath.md
-build/
-dist/

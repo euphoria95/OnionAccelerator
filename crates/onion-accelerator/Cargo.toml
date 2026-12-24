@@ -1,0 +1,45 @@
+[package]
+name = "onion-accelerator"
+version = "0.1.0"
+description = "Multi/partial download, remote-archive listing and a native Tor farm over a pool of SOCKS5 proxies"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "onion-accelerator"
+path = "src/main.rs"
+
+[dependencies]
+brotli-decompressor.workspace = true
+crawler = { path = "../crawler" }
+eventstream = { path = "../eventstream" }
+index = { path = "../index" }
+fancy-regex.workspace = true
+flate2.workspace = true
+libc.workspace = true
+log.workspace = true
+percent-encoding.workspace = true
+pycompat = { path = "../pycompat" }
+rand.workspace = true
+regex.workspace = true
+ruzstd.workspace = true
+rustls.workspace = true
+rvtree = { path = "../rvtree" }
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+ureq.workspace = true
+
+# musl's allocator takes one lock for every thread, and is slow without any.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+test-support = { path = "../test-support" }

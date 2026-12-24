@@ -1,0 +1,15 @@
+[package]
+name = "test-support"
+version = "0.0.0"
+description = "Local HTTP, range, gate and SOCKS5 servers for the integration tests"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+percent-encoding.workspace = true
+rand.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+sha2.workspace = true

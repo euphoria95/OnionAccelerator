@@ -1,0 +1,42 @@
+[package]
+name = "rvtree"
+version = "0.1.0"
+description = "List and extract from very large remote archives over Tor, without downloading them"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "rvtree"
+path = "src/main.rs"
+
+[dependencies]
+bzip2.workspace = true
+clap.workspace = true
+crc32fast.workspace = true
+ctrlc.workspace = true
+flate2.workspace = true
+liblzma.workspace = true
+log.workspace = true
+percent-encoding.workspace = true
+rand.workspace = true
+regex.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+ruzstd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+terminal_size.workspace = true
+ureq.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+test-support = { path = "../test-support" }

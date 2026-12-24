@@ -1,0 +1,27 @@
+[package]
+name = "index"
+version = "0.1.0"
+description = "A persistent SQLite index of what crawls and archive walks have found, scored and diffable"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fancy-regex.workspace = true
+libc.workspace = true
+log.workspace = true
+regex.workspace = true
+pycompat = { path = "../pycompat" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rvtree = { path = "../rvtree" }
+serde_json.workspace = true
+sha2.workspace = true
+toml = "0.8"
+ureq.workspace = true
+
+[dev-dependencies]
+eventstream = { path = "../eventstream" }
+tempfile.workspace = true
+test-support = { path = "../test-support" }

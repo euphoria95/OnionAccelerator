@@ -13,7 +13,7 @@ not until it stops. `--stream` publishes each finding as it happens, over HTTP, 
 something else to read while the run is still going:
 
 ```bash
-python3 OnionAccelerator.py --mode crawl --url http://target.onion/ --stream &
+onion-accelerator --mode crawl --url http://target.onion/ --stream &
 
 # every file whose name or path matches, as it is discovered
 curl -sN 'http://127.0.0.1:8787/events?kinds=crawl.file&match=(?i)payroll'
@@ -111,7 +111,7 @@ writes hits as JSONL, reconnects from its last sequence number if the socket dro
 records any gap as a hit of its own.
 
 ```bash
-python3 OnionAccelerator.py --mode crawl --url http://target.onion/ --stream --stream-wait &
+onion-accelerator --mode crawl --url http://target.onion/ --stream --stream-wait &
 python3 contrib/streamhunt.py --keywords scope.txt --out hits.jsonl
 ```
 
@@ -124,26 +124,3 @@ python3 contrib/streamhunt.py --keywords scope.txt --out hits.jsonl
 The stream is read-only. There is no way to steer a run through it — no seed injection,
 no stop command — by design.
 
-## Waiting for a target to go live (`contrib/sensor.py`)
-
-Some targets — a leak site's per-victim "final" endpoint, most often — do not serve
-anything crawlable the moment they are known about. `contrib/sensor.py` polls one URL
-with `--mode crawl --detect` on an interval, and the moment that call reports the target
-usable, it stops polling and feeds the newest job directory under `crawls/` to
-`--resume` — so a crawl started early (or cut short because the target was not up yet)
-continues instead of starting over:
-
-```bash
-python3 OnionAccelerator.py --mode crawl --url http://target.onion/dl/1/ --max-pages 1 &
-wait   # let the first pass fail/park, leaving a frontier journal to resume from
-
-python3 contrib/sensor.py --url http://target.onion/site/data?uuid=... \
-    --interval 300 -- --socks 127.0.0.1:5000,127.0.0.1:5001
-```
-
-Everything after the `--` is passed through unchanged to both the `--detect` poll and
-the `--resume` run it triggers. `--resume-dir JOB_DIR` picks a job explicitly instead of
-the newest one; `--max-polls N` gives up instead of polling forever. It never opens a
-socket itself — detection and the resumed crawl both go through
-`OnionAccelerator.py`, so proxy selection and the farm's own safety rails apply exactly
-as they would to a run started by hand.

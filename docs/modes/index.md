@@ -7,26 +7,25 @@ question changes from "what is on this site" to "what is new, and what touches u
 
 A crawl writes `crawls/<job_id>/`; a tree listing writes ndjson; neither remembers the
 last one. The index does: every path, once per target, with the runs that saw it, what
-each matched, and what has been downloaded. It is standard-library Python over SQLite, in
-the `index/` package, and `--mode index ACTION` is its command line.
+each matched, and what has been downloaded. `--mode index ACTION` is its command line.
 
 ```bash
 # Index a finished crawl, or watch one as it runs:
-python3 OnionAccelerator.py --mode index ingest crawls/20261113_103000_ab12cd
-python3 OnionAccelerator.py --mode index live --stream-url http://127.0.0.1:8787
+onion-accelerator --mode index ingest crawls/20261113_103000_ab12cd
+onion-accelerator --mode index live --stream-url http://127.0.0.1:8787
 
 # An rvtree listing (rvtree does not say which archive it walked, so you must):
-python3 OnionAccelerator.py --mode index ingest tree.ndjson --archive-url https://example.onion/b.7z
+onion-accelerator --mode index ingest tree.ndjson --archive-url https://example.onion/b.7z
 
 # Ask it things:
-python3 OnionAccelerator.py --mode index hits --min-score 60 --explain
-python3 OnionAccelerator.py --mode index search payroll 2024
-python3 OnionAccelerator.py --mode index diff --target example.onion
+onion-accelerator --mode index hits --min-score 60 --explain
+onion-accelerator --mode index search payroll 2024
+onion-accelerator --mode index diff --target example.onion
 
 # Pull down what matters, then hand it on:
-python3 OnionAccelerator.py --mode index fetch --min-score 85 --dry-run
-python3 OnionAccelerator.py --mode index fetch --min-score 85
-python3 OnionAccelerator.py --mode index export --format csv --min-score 60 --out case-12.csv
+onion-accelerator --mode index fetch --min-score 85 --dry-run
+onion-accelerator --mode index fetch --min-score 85
+onion-accelerator --mode index export --format csv --min-score 60 --out case-12.csv
 ```
 
 `--full-help index` lists every action and option.
@@ -73,9 +72,9 @@ SELECT t.host, e.path, e.first_run, e.last_run FROM entries_fts
 
 ## Scoring, and saying why
 
-Rule packs are TOML under `index/packs/` — credential and key material, mail stores,
+Rule packs are TOML under `data/packs/`, compiled in — credential and key material, mail stores,
 directory-service dumps, remote-access configs, database dumps, and HR, finance and legal
-paths — following the pattern of `crawler/listing/templates/`: coverage is a file, not a
+paths — following the pattern of `data/templates/`: coverage is a file, not a
 code change. Each rule has a score from 1 to 100, a reason, and `positive` / `negative`
 example paths that a test runs, so a rule cannot ship matching less or more than it
 claims. An entry's score is its best hit; every hit stores the rule, the reason and the
@@ -138,5 +137,4 @@ provided.
 ## Scale
 
 A million entries ingest in minutes on a laptop and a path search returns in well under a
-second (`tests/test_index_scale.py`, marked `slow`; the measured numbers are in the pull
-request that added it, not estimated here).
+second (`crates/index/tests/scale.rs`, run on request).
