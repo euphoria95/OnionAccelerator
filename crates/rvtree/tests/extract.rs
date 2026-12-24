@@ -156,13 +156,11 @@ fn single_block_xz_extraction_is_bounded_by_max_fetch_not_refused() {
 #[test]
 fn a_flipped_byte_in_a_7z_member_is_noticed_and_leaves_no_file() {
     let mut data = std::fs::read(fixture("test.nonsolid.7z")).unwrap();
-    // Folders follow the 32-byte signature header; this lands inside the packed data.
-    let packed = u64::from_le_bytes(data[12..20].try_into().unwrap()) as usize;
+    // Packed data follows the 32-byte signature header, first member first: 3 MB of file_1.txt.
+    // Only the member is damaged, so that the header is read and the member's own check decides.
+    data[32 + 1_500_000] ^= 1;
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("member");
-    for at in (32..32 + packed).step_by((packed / 40).max(1)) {
-        data[at] ^= 1;
-    }
     std::fs::write(dir.path().join("bad.7z"), &data).unwrap();
     let server = RangeServer::with(RangeOptions {
         root: Some(dir.path().to_path_buf()),
@@ -172,12 +170,17 @@ fn a_flipped_byte_in_a_7z_member_is_noticed_and_leaves_no_file() {
     let r = rvtree(&[
         "extract",
         &url,
-        "payload/sub/small.bin",
+        "payload/file_1.txt",
         "--proxy",
         "none",
         "-o",
         out.to_str().unwrap(),
     ]);
     assert_eq!(r.status.code(), Some(1), "{}", stderr(&r));
+    let said = stderr(&r); // by the decoder, or by the checksum if the decoder got through
+    assert!(
+        said.contains("compressed data is damaged") || said.contains("CRC mismatch"),
+        "{said}"
+    );
     assert!(!out.exists());
 }
