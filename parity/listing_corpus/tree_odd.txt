@@ -1,0 +1,7 @@
+garbage before
+├── [4.0K]  ./dumps
+│   ├── [ 12K]  ./dumps/raw/part.bin
+│   └── [1.5M]  ./dumps/.env
+└── [   0]  ./README
+
+3 directories, 2 files

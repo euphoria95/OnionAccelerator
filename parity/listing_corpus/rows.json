@@ -1,0 +1,5 @@
+{"data": {"content": [{"name": "a", "is_dir": true, "size": 0, "modified": "2024-01-01"},
+ {"name": "b.txt", "is_dir": false, "size": 12.7, "modified": 1700000000},
+ {"name": "", "is_dir": false}, {"name": ".."}, {"Name": "c.bin", "Size": "42 ", "ModTime": null},
+ {"name": "d/", "type": "Folder"}, {"filename": "e.log", "bytes": true, "mime": "text/plain"}, 7, null,
+ {"name": "é ü.txt", "size": 9007199254740993}], "total": 5, "next": "tok2"}}
